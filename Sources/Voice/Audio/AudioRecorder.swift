@@ -2,6 +2,11 @@ import AVFoundation
 import CoreAudio
 import Foundation
 import ObjCExceptionCatcher
+import os
+
+enum AudioRecorderLog {
+    static let recorder = Logger(subsystem: "app.vibevoice.oss.macos.audio", category: "recorder")
+}
 
 enum AudioRecorderError: LocalizedError {
     case microphoneDenied
@@ -77,8 +82,44 @@ final class AudioRecorder: @unchecked Sendable {
     /// Bumped on every tear-down so a delayed start won't installTap on a replaced engine.
     private var engineGeneration = 0
     private var boundDeviceID: AudioDeviceID?
+
+    /// Capture-liveness state, read by the watchdog from its own queue and written by
+    /// `process()` on `processingQueue`. Never held while taking `sessionLock`.
+    private let flowLock = NSLock()
+    private var lastBufferAt: CFAbsoluteTime = 0
+    private var captureIsLive = false
+    private var isRecovering = false
+    private var recoveryCount = 0
+
+    private let watchdogQueue = DispatchQueue(label: "app.vibevoice.oss.audio-watchdog")
+    private var watchdog: DispatchSourceTimer?
+    private var configurationObserver: NSObjectProtocol?
+
+    /// A buffer every ~20–100 ms is normal, so this only trips on a dead IO thread. Kept
+    /// short because every millisecond before the restart is audio nobody gets back.
+    private static let stallTimeout: CFAbsoluteTime = 0.45
+    private static let watchdogInterval: TimeInterval = 0.15
+    /// Enough to ride out a burst of route changes, few enough to stop a rebuild loop.
+    private static let maxRecoveries = 12
+
     init() {
         AudioInputDevices.ensureDeviceChangeSubscription()
+        // Logged, not acted on: a configuration change does not always kill the tap, and
+        // the watchdog already restarts capture when buffers actually stop arriving.
+        configurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: nil,
+            queue: nil
+        ) { _ in
+            AudioRecorderLog.recorder.notice("engine configuration changed")
+        }
+    }
+
+    deinit {
+        if let configurationObserver {
+            NotificationCenter.default.removeObserver(configurationObserver)
+        }
+        watchdog?.cancel()
     }
 
     func deviceName(for uid: String) -> String {
@@ -131,6 +172,8 @@ final class AudioRecorder: @unchecked Sendable {
         // Capture headphones first, then restore after binding input + starting the engine.
         let preservedOutput = AudioInputDevices.captureOutputRoute()
 
+        flowLock.withLock { recoveryCount = 0 }
+
         // Only on the first switch of a session — a retry must not record the device we
         // just selected ourselves as the one to put back.
         sessionLock.withLock {
@@ -147,6 +190,23 @@ final class AudioRecorder: @unchecked Sendable {
         // Restoring headphones can flip a BT mic back to the built-in default — re-pin.
         reassertSessionInput(afterOutputRestore: preservedOutput)
 
+        try await activateEngine(
+            device: device,
+            preservedOutput: preservedOutput,
+            keepCapturedAudio: false
+        )
+    }
+
+    /// Build a running engine with a tap on `device`.
+    ///
+    /// `keepCapturedAudio` is what separates a fresh session from a mid-session restart:
+    /// a restart must leave `samples` alone, so the recording continues across the gap
+    /// instead of starting over from the moment the hardware faltered.
+    private func activateEngine(
+        device: AudioInputDevice,
+        preservedOutput: AudioOutputRouteSnapshot,
+        keepCapturedAudio: Bool
+    ) async throws {
         let generation: Int = try sessionLock.withLock {
             tearDownEngineLocked()
             try bindInputDeviceLocked(device)
@@ -162,7 +222,9 @@ final class AudioRecorder: @unchecked Sendable {
         )
 
         try sessionLock.withLock {
-            guard generation == engineGeneration else {
+            // A stop() that landed while the format poll was running must win, or the
+            // restart path would leave an engine capturing into a finished session.
+            guard generation == engineGeneration, sessionInputDevice != nil else {
                 throw AudioRecorderError.invalidInputFormat(device: device.name)
             }
             try bindInputDeviceLocked(device)
@@ -182,7 +244,9 @@ final class AudioRecorder: @unchecked Sendable {
             let configuredRate = sampleRate
             let handlers = Handlers(level: onLevel, bands: onBands, pcm: onPCMFrame)
             processingQueue.sync {
-                samples.removeAll(keepingCapacity: true)
+                if !keepCapturedAudio {
+                    samples.removeAll(keepingCapacity: true)
+                }
                 pcmCarry.removeAll(keepingCapacity: true)
                 smoothedBands = .silent
                 processingInputRate = configuredRate
@@ -197,6 +261,8 @@ final class AudioRecorder: @unchecked Sendable {
                 tearDownEngineLocked()
                 throw error
             }
+
+            beginFlowTrackingLocked()
 
             // engine.start() often rebinds the AU to the system default — force the
             // Settings selection again, then put headphones back without losing the mic.
@@ -220,12 +286,21 @@ final class AudioRecorder: @unchecked Sendable {
         }
     }
 
+    /// Writes only what actually drifted.
+    ///
+    /// Setting `CurrentDevice` on a live IO unit makes the HAL renegotiate the whole
+    /// composition, and with a Bluetooth device in the graph that renegotiation can come
+    /// back as a failed restart of our own input stream. Re-pinning a device that is
+    /// already pinned bought nothing and paid that risk on every route restore.
     private func reassertSessionInputLocked(afterOutputRestore snapshot: AudioOutputRouteSnapshot) {
         _ = AudioInputDevices.restoreOutputRoute(snapshot)
         guard let device = sessionInputDevice else { return }
-        _ = AudioInputDevices.setDefaultInputDevice(device.id)
-        if let audioUnit = engine.inputNode.audioUnit {
-            try? AudioInputDevices.pinInputDevice(device, on: audioUnit)
+        if AudioInputDevices.defaultInputDeviceID() != device.id {
+            _ = AudioInputDevices.setDefaultInputDevice(device.id)
+        }
+        if let audioUnit = engine.inputNode.audioUnit,
+           AudioInputDevices.currentInputDeviceID(of: audioUnit) != device.id {
+            _ = try? AudioInputDevices.pinInputDevice(device, on: audioUnit)
             boundDeviceID = device.id
         }
     }
@@ -234,6 +309,10 @@ final class AudioRecorder: @unchecked Sendable {
         let input = engine.inputNode
         guard let audioUnit = input.audioUnit else {
             throw AudioInputDeviceError.cannotSelect(device.name, -1)
+        }
+        guard AudioInputDevices.currentInputDeviceID(of: audioUnit) != device.id else {
+            boundDeviceID = device.id
+            return
         }
         _ = try AudioInputDevices.pinInputDevice(device, on: audioUnit)
         boundDeviceID = device.id
@@ -343,9 +422,115 @@ final class AudioRecorder: @unchecked Sendable {
         format.sampleRate >= 8_000 && format.channelCount >= 1
     }
 
+    // MARK: - Stall detection
+
+    /// Watch for a capture that has stopped delivering while still reporting healthy.
+    ///
+    /// `AVAudioEngine.isRunning` stays true when the HAL fails to restart our input
+    /// stream, which is what a Bluetooth route change can provoke: playback ending on a
+    /// BT device makes CoreAudio renegotiate the composition, our input IO comes back
+    /// with `_StartIO` failing (error 35), and the tap goes silent for the rest of the
+    /// session. Nothing else notices — the recording just ends early, mid-sentence,
+    /// while the UI still says it is recording.
+    private func beginFlowTrackingLocked() {
+        flowLock.withLock {
+            lastBufferAt = CFAbsoluteTimeGetCurrent()
+            captureIsLive = true
+            isRecovering = false
+        }
+
+        watchdog?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: watchdogQueue)
+        timer.schedule(
+            deadline: .now() + Self.stallTimeout,
+            repeating: Self.watchdogInterval,
+            leeway: .milliseconds(50)
+        )
+        timer.setEventHandler { [weak self] in
+            self?.checkCaptureFlow()
+        }
+        watchdog = timer
+        timer.activate()
+    }
+
+    private func endFlowTrackingLocked() {
+        watchdog?.cancel()
+        watchdog = nil
+        flowLock.withLock {
+            captureIsLive = false
+            lastBufferAt = 0
+        }
+    }
+
+    private func checkCaptureFlow() {
+        let now = CFAbsoluteTimeGetCurrent()
+        let stalledFor: CFAbsoluteTime? = flowLock.withLock {
+            guard captureIsLive, !isRecovering, lastBufferAt > 0 else { return nil }
+            let gap = now - lastBufferAt
+            guard gap > Self.stallTimeout, recoveryCount < Self.maxRecoveries else { return nil }
+            isRecovering = true
+            recoveryCount += 1
+            return gap
+        }
+        guard let stalledFor else { return }
+
+        AudioRecorderLog.recorder.error(
+            "capture stalled for \(stalledFor, format: .fixed(precision: 2))s — restarting"
+        )
+        Task.detached { [weak self] in
+            await self?.restartAfterStall()
+        }
+    }
+
+    /// Rebuild the engine around the same device, keeping the audio captured so far.
+    private func restartAfterStall() async {
+        var restarted = false
+        for attempt in 0..<3 {
+            if attempt > 0 {
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+            // Re-resolve every attempt: the route change that killed the stream can also
+            // have replaced the device's HAL object.
+            let device: AudioInputDevice? = sessionLock.withLock { sessionInputDevice }
+            guard let device else { break }
+            let live = AudioInputDevices.resolveLive(uid: device.uid) ?? device
+
+            do {
+                try await activateEngine(
+                    device: live,
+                    preservedOutput: AudioInputDevices.captureOutputRoute(),
+                    keepCapturedAudio: true
+                )
+                restarted = true
+                break
+            } catch {
+                AudioRecorderLog.recorder.error(
+                    """
+                    capture restart attempt \(attempt + 1) failed: \
+                    \(error.localizedDescription, privacy: .public)
+                    """
+                )
+                sessionLock.withLock { tearDownEngineLocked() }
+            }
+        }
+
+        if restarted {
+            let count = flowLock.withLock { recoveryCount }
+            AudioRecorderLog.recorder.notice("capture restarted (recovery #\(count))")
+        } else {
+            // Leave `samples` intact: a truncated recording still beats losing all of it.
+            flowLock.withLock { isRecovering = false }
+            AudioRecorderLog.recorder.error("capture restart gave up")
+        }
+    }
+
     func stop() throws -> Data {
-        sessionLock.withLock { tearDownEngineLocked() }
-        clearSessionInputPin()
+        // Clearing the pin under the same lock as the tear-down is what stops an in-flight
+        // stall recovery from rebuilding the engine after the session has ended.
+        sessionLock.withLock {
+            sessionInputDevice = nil
+            tearDownEngineLocked()
+        }
         restoreSystemInputRoute()
         // Removing the tap first means this sync drains every buffer already handed to
         // the queue. Reading before the tear-down dropped whatever was still in flight,
@@ -357,6 +542,13 @@ final class AudioRecorder: @unchecked Sendable {
             smoothedBands = .silent
             return recorded
         }
+        let recoveries = flowLock.withLock { recoveryCount }
+        AudioRecorderLog.recorder.notice(
+            """
+            stop captured=\(Double(recorded.count) / 16_000, format: .fixed(precision: 1))s \
+            restarts=\(recoveries)
+            """
+        )
         guard !recorded.isEmpty else { throw AudioRecorderError.noSamples }
 
         let peak = recorded.reduce(Float.zero) { max($0, abs($1)) }
@@ -385,8 +577,10 @@ final class AudioRecorder: @unchecked Sendable {
 
     /// Discard an in-progress capture without requiring samples (e.g. superseded start).
     func cancel() {
-        sessionLock.withLock { tearDownEngineLocked() }
-        clearSessionInputPin()
+        sessionLock.withLock {
+            sessionInputDevice = nil
+            tearDownEngineLocked()
+        }
         restoreSystemInputRoute()
         processingQueue.sync {
             samples.removeAll(keepingCapacity: false)
@@ -399,6 +593,7 @@ final class AudioRecorder: @unchecked Sendable {
         routeRestoreGeneration += 1
         engineGeneration += 1
         boundDeviceID = nil
+        endFlowTrackingLocked()
         if engine.isRunning {
             engine.stop()
         }
@@ -409,10 +604,6 @@ final class AudioRecorder: @unchecked Sendable {
         tapNode = nil
         // Fresh engine avoids AVAudioEngine tap-state desync that aborts on re-install.
         engine = AVAudioEngine()
-    }
-
-    private func clearSessionInputPin() {
-        sessionLock.withLock { sessionInputDevice = nil }
     }
 
     /// Tap callback. Runs on a real-time audio thread with a hard deadline, so it does
@@ -432,6 +623,7 @@ final class AudioRecorder: @unchecked Sendable {
         dispatchPrecondition(condition: .onQueue(processingQueue))
         let frameCount = mono.count
         guard frameCount > 0 else { return }
+        flowLock.withLock { lastBufferAt = CFAbsoluteTimeGetCurrent() }
 
         // Keep the resampler aligned with whatever format the tap actually delivers,
         // which is not always the format the engine reported at install time.

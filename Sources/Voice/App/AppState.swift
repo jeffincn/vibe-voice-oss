@@ -809,7 +809,7 @@ final class AppState: ObservableObject {
                 stageTiming.enter(.finalizing)
                 phase = .finalizing
                 if let session = streamingSession {
-                    transcript = try await session.finish()
+                    transcript = try await session.finish(finalWAV: snapshot.wav)
                     streamingSession = nil
                 } else if let wav = snapshot.wav {
                     // Session failed to open — fall back to batch on the captured WAV.
@@ -825,7 +825,7 @@ final class AppState: ObservableObject {
 
             case .sseResult:
                 // Live captions already ran during recording; finalize on full WAV (+ SSE if available).
-                streamingSession?.cancel()
+                await streamingSession?.cancelAndWait()
                 streamingSession = nil
                 stageTiming.enter(.transcribing)
                 phase = .transcribing
@@ -844,7 +844,7 @@ final class AppState: ObservableObject {
                 publishFinalTranscript(transcript)
 
             case .batch:
-                streamingSession?.cancel()
+                await streamingSession?.cancelAndWait()
                 streamingSession = nil
                 stageTiming.enter(.transcribing)
                 phase = .transcribing
