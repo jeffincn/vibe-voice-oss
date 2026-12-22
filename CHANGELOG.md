@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Build 120:** Check for stable releases from the menu or General settings. Update and restart using the verified Linghan ZIP, refreshing an installed Pinyin input source when necessary. Pause replacement during recording or transcription and roll back if the swap or launch fails.
+- **Build 119:** Install the developer build under Linghan.app so Finder and Launchpad can use the English and Chinese names.
+
 ## Linghan / 灵翰 0.9.0
 
 Dictation build 118 · Pinyin build 61 · macOS 15+ on Apple Silicon

@@ -420,6 +420,10 @@ private struct MenuPanel: View {
                 }
                 .buttonStyle(MenuFooterButtonStyle())
 
+                AppUpdateControl()
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+
                 Text("\(L10n.t(.voiceAppName)) · \(AppVersion.fullLabel)")
                     .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(AppChrome.sidebarIdle)

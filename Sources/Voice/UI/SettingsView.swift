@@ -267,6 +267,7 @@ private struct SettingsForm: View {
                 .pickerStyle(.menu)
             }
             caption(L10n.t(.uiLanguageCaption))
+            AppUpdateControl()
             pickerRow(L10n.t(.mixedOutputStyle)) {
                 Picker("", selection: Binding(
                     get: { settings.mixedOutputStyle },

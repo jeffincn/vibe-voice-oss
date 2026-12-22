@@ -105,7 +105,7 @@ final class HotKeyManager {
         handlerUnavailable = !installedHandler
     }
 
-    private func unregisterAll() {
+    func unregisterAll() {
         for ref in hotKeys {
             UnregisterEventHotKey(ref)
         }

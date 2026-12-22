@@ -8,7 +8,7 @@ cask "vibe-voice-oss" do
   desc "Menu bar dictation with on-device speech recognition"
   homepage "https://github.com/jeffincn/vibe-voice-oss"
 
-  depends_on macos: ">= :sequoia"
+  depends_on macos: :sequoia
   depends_on arch: :arm64
 
   app "Linghan.app"

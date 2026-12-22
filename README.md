@@ -21,10 +21,24 @@ If an upgrade leaves a stale name or a blank icon, switch to ABC and remove and 
 
 ```zsh
 brew tap jeffincn/vibe-voice-oss https://github.com/jeffincn/vibe-voice-oss
+brew trust --cask jeffincn/vibe-voice-oss/vibe-voice-oss
 brew install --cask jeffincn/vibe-voice-oss/vibe-voice-oss
 ```
 
-Install the separate Pinyin package above for the system input source.
+The trust command applies only to this cask. Omit it on older Homebrew versions that do not have a trust command. Install the separate Pinyin package above for the system input source. If Linghan is already installed from source, you do not need to install it again. Do not force Homebrew to replace a newer developer build.
+
+For Homebrew-managed installs:
+
+```zsh
+brew update
+brew upgrade --cask jeffincn/vibe-voice-oss/vibe-voice-oss
+```
+
+### Check for updates (source builds from build 120)
+
+In Linghan’s menu or **Settings → General**, click **Check for Updates**. For a newer stable version, choose **Update to … and Restart**. The app checks GitHub only on request. It compares release versions, not local build numbers. The published 0.9.0 binary (118) predates this control; use Homebrew or install the next release manually to get it.
+
+Updates require a writable Linghan.app in Applications and a package signed by the same Apple team. The updater verifies the release SHA-256, signatures, IDs and versions before swapping files. It refreshes an existing, writable Pinyin input source when a newer input build is bundled. If the installation requires administrator privileges, use the release page and the macOS installer. It does not change your model or dictionary directories.
 
 ### Build from source
 

@@ -42,6 +42,19 @@ enum L10n {
         case tokenUsage
         case tokenUsageHelp
         case voiceAppName
+        case updateCheck
+        case updateChecking
+        case updateCurrent
+        case updateInstall
+        case updateDownloading
+        case updateRestarting
+        case updateCheckFailed
+        case updateRejected
+        case updateRecovery
+        case updateLocation
+        case updateDownloadFailed
+        case updateReleases
+        case updateBusy
         case quitApp
         case windowStageTiming
         case windowTokenUsage
@@ -480,6 +493,19 @@ enum L10n {
         .tokenUsage: "Token 用量",
         .tokenUsageHelp: "查看语音转写与 LLM 后处理接口返回的实际 Usage",
         .voiceAppName: "灵翰",
+        .updateCheck: "检查更新…",
+        .updateChecking: "正在检查更新…",
+        .updateCurrent: "%@ 已是最新版本 · 重新检查",
+        .updateInstall: "更新到 %@ 并重新启动",
+        .updateDownloading: "正在下载并验证更新…",
+        .updateRestarting: "正在安装并重启灵翰…",
+        .updateCheckFailed: "无法检查更新，请稍后重试。",
+        .updateRejected: "安装包不完整或签名不匹配，已停止更新。",
+        .updateRecovery: "未能完整恢复旧版。请从发布页重新安装。",
+        .updateLocation: "无法替换或启动应用。请从发布页手动安装。",
+        .updateDownloadFailed: "下载失败，请检查网络后重试。",
+        .updateReleases: "查看版本说明与安装包",
+        .updateBusy: "请在当前任务完成后更新。",
         .quitApp: "退出灵翰",
         .windowStageTiming: "阶段耗时报告",
         .windowTokenUsage: "Token 用量统计",
@@ -857,6 +883,19 @@ enum L10n {
         .tokenUsage: "Token usage",
         .tokenUsageHelp: "Usage reported by ASR and LLM APIs",
         .voiceAppName: "Linghan",
+        .updateCheck: "Check for Updates…",
+        .updateChecking: "Checking for updates…",
+        .updateCurrent: "%@ is up to date · Check again",
+        .updateInstall: "Update to %@ and Restart",
+        .updateDownloading: "Downloading and verifying…",
+        .updateRestarting: "Installing and restarting Linghan…",
+        .updateCheckFailed: "Could not check for updates. Try again later.",
+        .updateRejected: "Package or signature verification failed. Update stopped.",
+        .updateRecovery: "Rollback incomplete. Reinstall from the release page.",
+        .updateLocation: "Could not replace or launch the app. Install manually from the release page.",
+        .updateDownloadFailed: "Download failed. Check your connection and retry.",
+        .updateReleases: "Release Notes and Downloads",
+        .updateBusy: "Update when the current task finishes.",
         .quitApp: "Quit Linghan",
         .windowStageTiming: "Stage Timing Report",
         .windowTokenUsage: "Token Usage",
@@ -1233,6 +1272,19 @@ enum L10n {
         .tokenUsage: "Token 使用量",
         .tokenUsageHelp: "ASR と LLM API が返した使用量を確認します",
         .voiceAppName: "Linghan",
+        .updateCheck: "アップデートを確認…",
+        .updateChecking: "アップデートを確認中…",
+        .updateCurrent: "%@ は最新版です · 再確認",
+        .updateInstall: "%@ に更新して再起動",
+        .updateDownloading: "ダウンロードして検証中…",
+        .updateRestarting: "インストールして再起動中…",
+        .updateCheckFailed: "確認できませんでした。後でもう一度お試しください。",
+        .updateRejected: "パッケージまたは署名を検証できず、更新を中止しました。",
+        .updateRecovery: "復元が完了しませんでした。配布ページから再インストールしてください。",
+        .updateLocation: "アプリを入れ替えまたは起動できません。手動でインストールしてください。",
+        .updateDownloadFailed: "ダウンロードに失敗しました。接続を確認してください。",
+        .updateReleases: "リリースノートとダウンロード",
+        .updateBusy: "処理が終わってから更新してください。",
         .quitApp: "Linghan を終了",
         .windowStageTiming: "処理時間レポート",
         .windowTokenUsage: "Token 使用量",

@@ -181,6 +181,24 @@ final class AppState: ObservableObject {
     private let partialPublishInterval: TimeInterval = 1.0 / 20.0
     /// Serializes start paths so overlapping ⌘⇧R / menu / permission probe cannot double-open the engine.
     private var isStartingRecording = false
+    private var installingUpdate = false
+
+    var canInstallUpdate: Bool {
+        !phase.isBusy && !isStartingRecording && !isStartingVoicePipeline && !voicePipelineSessionActive
+            && !isPreparingLocalASRModel && !installingUpdate && pendingLearning == nil
+    }
+
+    func pauseForUpdate() -> Bool {
+        guard canInstallUpdate else { return false }
+        installingUpdate = true
+        hotKey.unregisterAll()
+        return true
+    }
+
+    func resumeAfterUpdateFailure() {
+        installingUpdate = false
+        hotKey.registerAll()
+    }
     private var isStartingVoicePipeline = false
     /// True while an open Voice Pipeline listen session owns the mic/HUD (independent of the settings toggle).
     private var voicePipelineSessionActive = false
@@ -313,7 +331,7 @@ final class AppState: ObservableObject {
                     }
                 }
                 switch state.status {
-                case .requested where phase == .idle:
+                case .requested where phase == .idle && !installingUpdate:
                     inputMethodRequestID = state.requestID
                     _ = inputMethodBridge.update(.recording, from: state)
                     await beginRecording(outputMode: RecordingOutputMode(rawValue: state.mode.rawValue) ?? .smartRoute)
@@ -345,7 +363,7 @@ final class AppState: ObservableObject {
     /// Toggle Voice Pipeline (VAD → local ASR). Ending the session runs the same post rules as
     /// push-to-talk (structure / translate / Prompt / smart route) then pastes the result.
     func toggleVoicePipeline(outputMode: RecordingOutputMode? = nil) async {
-        if isStartingVoicePipeline { return }
+        if isStartingVoicePipeline || installingUpdate { return }
 
         // Stop only when actively listening (not while stuck on a start-failure screen).
         if voicePipeline.isListening {
@@ -692,7 +710,7 @@ final class AppState: ObservableObject {
     }
 
     func beginRecording(outputMode: RecordingOutputMode? = nil) async {
-        guard !isStartingRecording else { return }
+        guard !isStartingRecording, !installingUpdate else { return }
         if case .recording = phase { return }
 
         isStartingRecording = true

@@ -53,11 +53,12 @@ zsh scripts/build-app.sh
 
 ```zsh
 brew tap jeffincn/vibe-voice-oss https://github.com/jeffincn/vibe-voice-oss
+brew trust --cask jeffincn/vibe-voice-oss/vibe-voice-oss
 brew install --cask jeffincn/vibe-voice-oss/vibe-voice-oss
 brew upgrade --cask vibe-voice-oss
 brew uninstall --cask vibe-voice-oss
 ```
 
-每条命令都在一次性测试机执行。检查首次安装、重登、覆盖升级和回退后只出现一个 Linghan / 灵翰来源，切换器与设置页的名称、图标一致；卸载只移除本产品与系统注册，保留用户模型和词典，清除数据需单独选择。发布后可回退到上一份已校验的配方和模型。
+旧版 Homebrew 没有 trust 子命令时跳过该行。每条命令都在一次性测试机执行。检查首次安装、重登、覆盖升级和回退后只出现一个 Linghan / 灵翰来源，切换器与设置页的名称、图标一致；卸载只移除本产品与系统注册，保留用户模型和词典，清除数据需单独选择。发布后可回退到上一份已校验的配方和模型。
 
 **Mac App Store 可行性** · 与 0.9.1 并行，0.9.3 前完成可行性原型。根据 [Apple 审核指南 2.4.5](https://developer.apple.com/app-store/review/guidelines/#hardware-compatibility) 与 [App Sandbox](https://developer.apple.com/documentation/security/app-sandbox)，商店版本必须单独检验沙盒、单包安装与共享位置限制。现有向 /Library/Input Methods 安装独立 pkg 的方式不能直接照搬。验证受支持的输入源注册、模型目录授权、安全书签、进程通信、麦克风、热键和插入路径。若完整 IMK 不符合要求，先评估独立的沙盒语音应用与用户主动复制路径。1.0 要求记录验证结论和未解问题，不能将源码可构建表述为已获准上架。

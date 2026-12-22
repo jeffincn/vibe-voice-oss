@@ -2,6 +2,8 @@
 
 ## What leaves the device
 
+When you choose **Check for Updates**, Linghan requests the latest public release metadata from GitHub. Choosing **Update and Restart** downloads the release archive. These requests do not include transcripts, vocabulary, API keys, or recordings.
+
 Linghan sends audio and text only to the HTTP/WebSocket endpoints configured in Settings. The default endpoints are on `127.0.0.1`. If you point Settings at a remote service, that service receives the payloads you send (audio for ASR; text for translation / structure / prompt compile).
 
 When Professional Roles are enabled, the configured LLM also receives the selected candidate role descriptions (professional background, terminology, and writing boundaries) together with the transcript. Role profiles themselves are stored locally in the app's SQLite database.
