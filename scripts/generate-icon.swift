@@ -2,11 +2,11 @@
 import AppKit
 import Foundation
 
-/// Builds `Resources/Voice/VibeVoiceOSS.icns` from `Resources/InputMethod/VibeTypeIcon.png`.
+/// Builds `Resources/Voice/VibeVoiceOSS.icns` directly from the canonical color SVG.
 let root = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()
     .deletingLastPathComponent()
-let sourceURL = root.appendingPathComponent("Resources/InputMethod/VibeTypeIcon.png")
+let sourceURL = root.appendingPathComponent("Resources/InputMethod/LingHanColor.svg")
 let outputURL = URL(fileURLWithPath: CommandLine.arguments.dropFirst().first
     ?? root.appendingPathComponent("Resources/Voice/VibeVoiceOSS.icns").path)
 

@@ -14,13 +14,17 @@ import Foundation
 /// - Resources/Voice          → app Info.plist, entitlements, icon
 /// - Resources/InputMethod    → RimeData, Lexicon, CandidateRanker, VibeType assets
 
-let homebrewRimePrefix = "/opt/homebrew/opt/librime"
-var rimeCSettings: [CSetting] = []
-var rimeLinkerSettings: [LinkerSetting] = []
-if FileManager.default.fileExists(atPath: "\(homebrewRimePrefix)/include/rime_api.h") {
-    rimeCSettings.append(.unsafeFlags(["-I\(homebrewRimePrefix)/include"]))
-    rimeLinkerSettings.append(.unsafeFlags(["-L\(homebrewRimePrefix)/lib", "-lrime"]))
-}
+// The packaging script validates this prefix before invoking SwiftPM. Do not
+// probe the filesystem here: SwiftPM caches manifest evaluation, which can
+// preserve a pre-install "librime missing" result after librime is installed.
+let homebrewRimePrefix = ProcessInfo.processInfo.environment["VIBE_VOICE_RIME_PREFIX"]
+    ?? "/opt/homebrew/opt/librime"
+let rimeCSettings: [CSetting] = [
+    .unsafeFlags(["-I\(homebrewRimePrefix)/include"])
+]
+let rimeLinkerSettings: [LinkerSetting] = [
+    .unsafeFlags(["-L\(homebrewRimePrefix)/lib", "-lrime"])
+]
 
 let package = Package(
     name: "VibeVoiceOSS",

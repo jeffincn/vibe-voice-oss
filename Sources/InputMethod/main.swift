@@ -6,6 +6,7 @@ private enum InputSourceCommand: String {
     case register = "--register-input-source"
     case enable = "--enable-input-source"
     case select = "--select-input-source"
+    case rimeSmoke = "--rime-smoke"
 }
 
 private func inputSourceID(_ source: TISInputSource) -> String? {
@@ -55,31 +56,39 @@ private func runInputSourceCommand(_ command: InputSourceCommand) -> Int32 {
             return 1
         }
     case .enable:
-        guard let source = awaitInputSource(modeID) else {
-            fputs("error: input source not found: \(modeID)\n", stderr)
+        guard let parent = awaitInputSource(bundleID),
+              let mode = awaitInputSource(modeID) else {
+            fputs("error: input method or mode not found: \(bundleID), \(modeID)\n", stderr)
             return 1
         }
-        if inputSourceBoolean(source, kTISPropertyInputSourceIsEnabled) {
-            print("input source already enabled: \(modeID)")
-        } else {
+        // A default-state input mode can be reported as enabled even when it is
+        // only a history-menu ghost and macOS skips it while cycling sources.
+        // Reset both records before enabling them so Text Input Sources writes
+        // a real per-user registration instead of accepting the stale flag.
+        _ = TISDisableInputSource(mode)
+        _ = TISDisableInputSource(parent)
+        for (source, sourceID) in [(parent, bundleID), (mode, modeID)] {
             let status = TISEnableInputSource(source)
             if status != noErr {
-                fputs("warning: TISEnableInputSource returned \(status); logout will refresh it\n", stderr)
+                fputs("warning: TISEnableInputSource(\(sourceID)) returned \(status)\n", stderr)
             }
         }
+        print("enabled input method and mode: \(modeID)")
     case .select:
         guard let source = awaitInputSource(modeID) else {
             fputs("error: input source not found: \(modeID)\n", stderr)
             return 1
         }
-        guard inputSourceBoolean(source, kTISPropertyInputSourceIsEnabled),
-              inputSourceBoolean(source, kTISPropertyInputSourceIsSelectCapable) else {
+        guard inputSourceBoolean(source, kTISPropertyInputSourceIsSelectCapable) else {
             fputs("warning: \(modeID) is not selectable yet; logout will refresh it\n", stderr)
             return 0
         }
+        // Re-select even when TIS claims this source is already selected. That
+        // flag can survive an upgrade while the live IMK connection is gone.
         if inputSourceBoolean(source, kTISPropertyInputSourceIsSelected) {
-            print("input source already selected: \(modeID)")
-            return 0
+            if let abc = awaitInputSource("com.apple.keylayout.ABC") {
+                _ = TISSelectInputSource(abc)
+            }
         }
         // -50 here means the caller is outside the logged-in user's GUI
         // session, which is what the installer's `launchctl asuser` avoids.
@@ -89,6 +98,24 @@ private func runInputSourceCommand(_ command: InputSourceCommand) -> Int32 {
             return 0
         }
         print("selected input source: \(modeID)")
+    case .rimeSmoke:
+        guard let engine = VibeVoiceRimeEngine() else {
+            fputs("error: packaged Rime engine failed to initialize\n", stderr)
+            return 1
+        }
+        for scalar in "nihao".unicodeScalars {
+            let result = engine.process(keycode: scalar.value, modifiers: 0)
+            guard result.handled else {
+                fputs("error: Rime did not handle smoke-test key: \(scalar)\n", stderr)
+                return 1
+            }
+        }
+        let snapshot = engine.snapshot()
+        guard !snapshot.preedit.isEmpty, !snapshot.candidates.isEmpty else {
+            fputs("error: Rime produced no preedit/candidates for nihao\n", stderr)
+            return 1
+        }
+        print("Rime smoke passed: \(snapshot.preedit) -> \(snapshot.candidates[0].text)")
     }
     return 0
 }

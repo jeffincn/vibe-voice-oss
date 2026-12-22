@@ -86,6 +86,9 @@ PRIVILEGED=$(mktemp)
     echo "SOURCE=$(printf %q "$SOURCE_IMK")"
     echo "DEST=$(printf %q "$DESTINATION")"
     echo 'mkdir -p "$(dirname "$DEST")"'
+    # A merge copy leaves removed resources behind (for example an obsolete
+    # menu-icon PDF), which invalidates the new bundle's sealed signature.
+    echo 'rm -rf "$DEST"'
     echo '/usr/bin/ditto "$SOURCE" "$DEST"'
 } > "$PRIVILEGED"
 chmod 700 "$PRIVILEGED"
@@ -104,7 +107,30 @@ fi
 
 /usr/bin/codesign --verify --deep --strict "$DESTINATION"
 VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$DESTINATION/Contents/Info.plist")
+
+# librime's schema deployer only compiles the main translator's dictionary;
+# table_translator dictionaries (vibe_phrases, vibe_emoji) with explicit codes
+# are silently skipped. Use rime_deployer with helper schemas to compile them.
+RIME_DEPLOYER="${RIME_DEPLOYER:-$(command -v rime_deployer 2>/dev/null)}"
+SHARED_DATA="$DESTINATION/Contents/Resources/RimeData"
+USER_DATA="${HOME}/Library/Application Support/VibeVoiceOSS/Rime/User"
+STAGING="${HOME}/Library/Application Support/VibeVoiceOSS/Rime/Build"
+mkdir -p "$USER_DATA" "$STAGING"
+if [[ -n "$RIME_DEPLOYER" && -x "$RIME_DEPLOYER" ]]; then
+    for helper in "$SHARED_DATA"/vibe_*_compile.schema.yaml(N); do
+        "$RIME_DEPLOYER" --compile "$helper" "$USER_DATA" "$SHARED_DATA" "$STAGING" 2>/dev/null || true
+    done
+fi
+
+# Re-register the replaced bundle, then force-enable both its parent and mode.
+# macOS can otherwise retain a selected-but-inactive TIS record that passes
+# kTISPropertyInputSourceIsEnabled yet routes every key through ABC.
+INPUT_METHOD_EXECUTABLE="$DESTINATION/Contents/MacOS/VibeVoiceInputMethod"
+"$INPUT_METHOD_EXECUTABLE" --register-input-source
+/usr/bin/killall VibeVoiceInputMethod 2>/dev/null || true
 # Menu icon / localized name changes need the menu agents restarted.
 /usr/bin/killall TextInputMenuAgent 2>/dev/null || true
 /usr/bin/killall TextInputSwitcher 2>/dev/null || true
+"$INPUT_METHOD_EXECUTABLE" --enable-input-source
+"$INPUT_METHOD_EXECUTABLE" --select-input-source
 echo "Input method refreshed (CFBundleVersion $VERSION). Next keystroke relaunches it."

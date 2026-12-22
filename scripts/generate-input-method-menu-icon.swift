@@ -2,93 +2,83 @@
 import AppKit
 import Foundation
 
-/// Builds the input-source menu PDF from `Resources/InputMethod/VibeTypeIcon.png`.
-///
-/// Menu / Text Input icons are effectively template images: opaque pixels become
-/// the system tint. A full-bleed black square therefore collapses into a solid
-/// black blob. Extract the light glyph, paint it black on a transparent canvas.
+/// Places the canonical toolbar SVG on a macOS-style rounded input-source tile.
+/// The calligraphic paths and proportions stay untouched; only the surrounding
+/// canvas, neutral background, and inset are added to match Apple's 32×22 pt
+/// input-source icons.
 let root = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()
     .deletingLastPathComponent()
-let sourceURL = root.appendingPathComponent("Resources/InputMethod/VibeTypeIcon.png")
-let output = URL(fileURLWithPath: CommandLine.arguments.dropFirst().first
-    ?? root.appendingPathComponent("Resources/InputMethod/VibeTypeMenu.pdf").path)
+let sourceURL = root.appendingPathComponent("Resources/InputMethod/LingHanToolbar.svg")
+let outputURL = URL(fileURLWithPath: CommandLine.arguments.dropFirst().first
+    ?? root.appendingPathComponent("Resources/InputMethod/VibeTypeMenu.png").path)
 
-guard let source = NSImage(contentsOf: sourceURL),
-      let cgSource = source.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-    fputs("error: missing icon source at \(sourceURL.path)\n", stderr)
+guard let source = NSImage(contentsOf: sourceURL) else {
+    fputs("error: missing toolbar SVG at \(sourceURL.path)\n", stderr)
     exit(1)
 }
 
-let pixelSize = 256
-guard let bitmap = NSBitmapImageRep(
-    bitmapDataPlanes: nil,
-    pixelsWide: pixelSize,
-    pixelsHigh: pixelSize,
-    bitsPerSample: 8,
-    samplesPerPixel: 4,
-    hasAlpha: true,
-    isPlanar: false,
-    colorSpaceName: .deviceRGB,
-    bytesPerRow: 0,
-    bitsPerPixel: 0
-) else {
-    fputs("error: cannot allocate bitmap\n", stderr)
-    exit(1)
-}
-bitmap.size = NSSize(width: pixelSize, height: pixelSize)
+let pointSize = NSSize(width: 32, height: 22)
 
-NSGraphicsContext.saveGraphicsState()
-NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
-NSColor.clear.setFill()
-NSRect(x: 0, y: 0, width: pixelSize, height: pixelSize).fill()
-
-// Draw the brand mark, then rewrite pixels: keep light strokes as opaque black.
-let srcRep = NSBitmapImageRep(cgImage: cgSource)
-srcRep.draw(in: NSRect(x: 0, y: 0, width: pixelSize, height: pixelSize))
-NSGraphicsContext.restoreGraphicsState()
-
-guard let data = bitmap.bitmapData else {
-    fputs("error: no bitmap data\n", stderr)
-    exit(1)
-}
-let rowBytes = bitmap.bytesPerRow
-let threshold: UInt8 = 140
-for y in 0..<pixelSize {
-    let row = data.advanced(by: y * rowBytes)
-    for x in 0..<pixelSize {
-        let p = row.advanced(by: x * 4)
-        let r = p[0], g = p[1], b = p[2]
-        let luma = (Int(r) * 299 + Int(g) * 587 + Int(b) * 114) / 1000
-        if luma >= Int(threshold) {
-            // Glyph → opaque black (system tints this).
-            p[0] = 0; p[1] = 0; p[2] = 0; p[3] = 255
-        } else {
-            // Background → fully transparent.
-            p[0] = 0; p[1] = 0; p[2] = 0; p[3] = 0
-        }
+func writeVariant(scale: Int, to url: URL) throws {
+    let pixelWidth = Int(pointSize.width) * scale
+    let pixelHeight = Int(pointSize.height) * scale
+    guard let bitmap = NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: pixelWidth,
+        pixelsHigh: pixelHeight,
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+    ) else {
+        throw NSError(domain: "LingHanIcon", code: 1)
     }
+    bitmap.size = pointSize
+
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+    NSColor.clear.setFill()
+    NSRect(origin: .zero, size: pointSize).fill()
+
+    // Neutral light gray remains legible on both light and dark menu surfaces,
+    // matching the background treatment used by ABC and Apple's Pinyin icon.
+    NSColor(deviceWhite: 0.94, alpha: 1).setFill()
+    NSBezierPath(
+        roundedRect: NSRect(origin: .zero, size: pointSize),
+        xRadius: 6,
+        yRadius: 6
+    ).fill()
+
+    let markSize: CGFloat = 16
+    source.draw(
+        in: NSRect(
+            x: (pointSize.width - markSize) / 2,
+            y: (pointSize.height - markSize) / 2,
+            width: markSize,
+            height: markSize
+        ),
+        from: .zero,
+        operation: .sourceOver,
+        fraction: 1,
+        respectFlipped: true,
+        hints: [.interpolation: NSImageInterpolation.high]
+    )
+    NSGraphicsContext.restoreGraphicsState()
+
+    guard let png = bitmap.representation(using: .png, properties: [:]) else {
+        throw NSError(domain: "LingHanIcon", code: 2)
+    }
+    try png.write(to: url)
 }
 
-guard let glyph = bitmap.cgImage else {
-    fputs("error: cannot make CGImage from template bitmap\n", stderr)
-    exit(1)
-}
-
-// 18pt matches typical input-source menu glyph size; PDF keeps it sharp @2x/@3x.
-let pointSize = CGSize(width: 18, height: 18)
-var mediaBox = CGRect(origin: .zero, size: pointSize)
-guard let consumer = CGDataConsumer(url: output as CFURL),
-      let pdf = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
-    fputs("error: cannot create PDF at \(output.path)\n", stderr)
-    exit(1)
-}
-
-pdf.beginPDFPage(nil)
-pdf.clear(mediaBox)
-// Slight inset so the mark doesn't clip against neighboring menu chrome.
-let inset: CGFloat = 1.5
-pdf.draw(glyph, in: mediaBox.insetBy(dx: inset, dy: inset))
-pdf.endPDFPage()
-pdf.closePDF()
-print(output.path)
+// The base file carries the 32×22 pt logical size; @2x provides Retina detail.
+let retinaURL = outputURL.deletingLastPathComponent().appendingPathComponent(
+    "\(outputURL.deletingPathExtension().lastPathComponent)@2x.png"
+)
+try writeVariant(scale: 1, to: outputURL)
+try writeVariant(scale: 2, to: retinaURL)
+print(outputURL.path)

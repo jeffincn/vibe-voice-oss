@@ -43,8 +43,7 @@ static int copy_text(char *destination, size_t capacity, const char *source) {
 
 static int copy_commit(VVSession *value, char *commit, size_t commit_size) {
     clear_buffer(commit, commit_size);
-    RimeCommit result;
-    RIME_STRUCT_INIT(RimeCommit, result);
+    RIME_STRUCT(RimeCommit, result);
     if (!value->api->get_commit(value->session, &result)) return 0;
     int length = copy_text(commit, commit_size, result.text);
     value->api->free_commit(&result);
@@ -59,8 +58,12 @@ void *vv_rime_create(const char *shared_data_dir, const char *user_data_dir,
     if (!api) return NULL;
     pthread_mutex_lock(&vv_runtime_lock);
     const char *modules[] = {"default", "core", "dict", "gears", "levers", "plugins", NULL};
-    RimeTraits traits;
-    RIME_STRUCT_INIT(RimeTraits, traits);
+    /* RIME_STRUCT_INIT only writes data_size; it does not clear the remaining
+       fields. Leaving log_dir/min_log_level uninitialized made librime's
+       SetupLogging dereference stack garbage (observed as address 0x3f) when
+       InputMethodKit created the first controller. RIME_STRUCT zeroes the
+       complete ABI struct before setting its versioned size. */
+    RIME_STRUCT(RimeTraits, traits);
     traits.shared_data_dir = shared_data_dir;
     traits.user_data_dir = user_data_dir;
     traits.distribution_name = "Vibe Voice";
@@ -161,8 +164,7 @@ int vv_rime_snapshot(void *session, char *preedit, size_t preedit_size,
     if (page_number) *page_number = 0;
     if (is_last_page) *is_last_page = 1;
     if (!value) return 0;
-    RimeContext context;
-    RIME_STRUCT_INIT(RimeContext, context);
+    RIME_STRUCT(RimeContext, context);
     if (!value->api->get_context(value->session, &context)) return 0;
     copy_text(preedit, preedit_size, context.composition.preedit);
     if (highlighted_index) *highlighted_index = context.menu.highlighted_candidate_index;

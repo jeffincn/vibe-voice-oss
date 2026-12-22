@@ -10,6 +10,14 @@ INPUT_METHOD_BUNDLE_ID="app.vibevoice.oss.inputmethod.pinyin"
 INPUT_METHOD_PKG_ID="$INPUT_METHOD_BUNDLE_ID"
 INPUT_METHOD_PKG="$ROOT/dist/VibeVoiceInputMethod.pkg"
 ICON_NAME="VibeVoiceOSS"
+RIME_PREFIX="${VIBE_VOICE_RIME_PREFIX:-/opt/homebrew/opt/librime}"
+
+if [[ ! -f "$RIME_PREFIX/include/rime_api.h" || ! -f "$RIME_PREFIX/lib/librime.1.dylib" ]]; then
+    echo "error: librime is required to build the pinyin input method." >&2
+    echo "  Install it with: brew install librime" >&2
+    exit 1
+fi
+export VIBE_VOICE_RIME_PREFIX="$RIME_PREFIX"
 
 # The name is interpolated into paths that get rm -rf'd, including one under
 # /Applications, so it has to stay a plain bundle name.
@@ -87,10 +95,11 @@ cp "$ROOT/.build/release/${INPUT_METHOD_EXECUTABLE}" "$IMK_STAGED/Contents/MacOS
 cp "$ROOT/Sources/InputMethod/InputMethodInfo.plist" "$IMK_STAGED/Contents/Info.plist"
 printf 'APPL????' > "$IMK_STAGED/Contents/PkgInfo"
 cp "$ROOT/Resources/Voice/${ICON_NAME}.icns" "$IMK_STAGED/Contents/Resources/VibeVoice.icns"
-# Menu-bar / input-source list icons must be template PDFs. A full-color .icns
-# is what made Vibe Type look out of place next to ABC / Squirrel / Apple Pinyin.
-swift "$ROOT/scripts/generate-input-method-menu-icon.swift" "$ROOT/Resources/InputMethod/VibeTypeMenu.pdf"
-cp "$ROOT/Resources/InputMethod/VibeTypeMenu.pdf" "$IMK_STAGED/Contents/Resources/VibeTypeMenu.pdf"
+# Place the canonical toolbar SVG on a 32×22 pt rounded tile matching the
+# dimensions and background treatment of Apple's input-source icons.
+swift "$ROOT/scripts/generate-input-method-menu-icon.swift" "$ROOT/Resources/InputMethod/VibeTypeMenu.png"
+cp "$ROOT/Resources/InputMethod/VibeTypeMenu.png" "$IMK_STAGED/Contents/Resources/VibeTypeMenu.png"
+cp "$ROOT/Resources/InputMethod/VibeTypeMenu@2x.png" "$IMK_STAGED/Contents/Resources/VibeTypeMenu@2x.png"
 # Without these the input source list falls back to showing the raw mode identifier.
 for lproj in "$ROOT/Sources/InputMethod"/*.lproj(N); do
     ditto "$lproj" "$IMK_STAGED/Contents/Resources/${lproj:t}"
@@ -117,7 +126,6 @@ fi
 # it does not depend on a developer's Homebrew prefix at runtime. The C target
 # still builds a no-op adapter on machines without librime and falls back to
 # the built-in pinyin engine.
-RIME_PREFIX="${VIBE_VOICE_RIME_PREFIX:-/opt/homebrew/opt/librime}"
 IMK_FRAMEWORKS="$IMK_STAGED/Contents/Frameworks"
 if [[ -f "$RIME_PREFIX/lib/librime.1.dylib" ]]; then
     mkdir -p "$IMK_FRAMEWORKS"
@@ -139,7 +147,7 @@ if [[ -f "$RIME_PREFIX/lib/librime.1.dylib" ]]; then
     fi
     install_name_tool -id "@rpath/librime.1.dylib" "$IMK_FRAMEWORKS/librime.1.dylib"
     install_name_tool -change "$RIME_PREFIX/lib/librime.1.dylib" "@loader_path/../Frameworks/librime.1.dylib" "$IMK_STAGED/Contents/MacOS/${INPUT_METHOD_EXECUTABLE}"
-    for binary in "$IMK_FRAMEWORKS"/*.dylib "$IMK_STAGED/Contents/Resources/RimeData/rime-plugins"/*.dylib(N); do
+    for binary in "$IMK_FRAMEWORKS"/*.dylib(N) "$IMK_STAGED/Contents/Resources/RimeData/rime-plugins"/*.dylib(N); do
         [[ -f "$binary" ]] || continue
         while read -r dependency_path; do
             [[ "$dependency_path" == /opt/homebrew/opt/*/lib/*.dylib ]] || continue
@@ -177,7 +185,12 @@ fi
 # There is no nested Mach-O code in the bundle, so a plain signature seals
 # everything; the metallib is sealed as a resource.
 SIGN_ARGS=(--force --timestamp=none)
-IMK_SIGN_ARGS=(--force --timestamp=none --options runtime)
+IMK_ENTITLEMENTS="$ROOT/Resources/InputMethod/VibeVoiceInputMethod.entitlements"
+if [[ ! -f "$IMK_ENTITLEMENTS" ]]; then
+    echo "error: missing input method entitlements file: $IMK_ENTITLEMENTS" >&2
+    exit 1
+fi
+IMK_SIGN_ARGS=(--force --timestamp=none --options runtime --entitlements "$IMK_ENTITLEMENTS")
 ENTITLEMENTS="$ROOT/Resources/Voice/${EXECUTABLE_NAME}.entitlements"
 if [[ -z "${VIBE_VOICE_SKIP_HARDENED_RUNTIME:-}" ]]; then
     # The hardened runtime stops other processes from injecting code into the app
@@ -196,14 +209,14 @@ else
 fi
 
 if [[ -n "$IDENTITY" ]]; then
-    for nested_binary in "$IMK_FRAMEWORKS"/*.dylib "$IMK_STAGED/Contents/Resources/RimeData/rime-plugins"/*.dylib(N); do
+    for nested_binary in "$IMK_FRAMEWORKS"/*.dylib(N) "$IMK_STAGED/Contents/Resources/RimeData/rime-plugins"/*.dylib(N); do
         [[ -f "$nested_binary" ]] && codesign "${IMK_SIGN_ARGS[@]}" --sign "$IDENTITY" "$nested_binary"
     done
     codesign "${IMK_SIGN_ARGS[@]}" --sign "$IDENTITY" "$IMK_STAGED"
     codesign "${SIGN_ARGS[@]}" --sign "$IDENTITY" "$STAGED_APP"
     echo "Signed with: $IDENTITY"
 else
-    for nested_binary in "$IMK_FRAMEWORKS"/*.dylib "$IMK_STAGED/Contents/Resources/RimeData/rime-plugins"/*.dylib(N); do
+    for nested_binary in "$IMK_FRAMEWORKS"/*.dylib(N) "$IMK_STAGED/Contents/Resources/RimeData/rime-plugins"/*.dylib(N); do
         [[ -f "$nested_binary" ]] && codesign "${IMK_SIGN_ARGS[@]}" --sign - "$nested_binary"
     done
     codesign "${IMK_SIGN_ARGS[@]}" --sign - "$IMK_STAGED"
@@ -211,6 +224,12 @@ else
     echo "Warning: no persistent code-signing identity found; permissions may reset after rebuild."
 fi
 codesign --verify --deep --strict "$STAGED_APP"
+
+# Exercise the signed, self-contained InputMethodKit bundle rather than only
+# the SwiftPM build product. This catches packaged librime ABI, dependency,
+# hardened-runtime, and RimeData failures before the broken input method is
+# copied to dist/ or installed for the user.
+"$IMK_STAGED/Contents/MacOS/${INPUT_METHOD_EXECUTABLE}" --rime-smoke
 
 # Build a standard macOS installer package for the input method. Installing it
 # system-wide under /Library/Input Methods lets Text Input Sources discover it

@@ -905,7 +905,7 @@ final class InputMethodController: IMKInputController {
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
         let chinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true
         let alert = NSAlert()
-        alert.messageText = "Vibe Type"
+        alert.messageText = "灵翰"
         alert.informativeText = chinese
             ? "版本 \(version)（\(build)）\nVibe Voice OSS 拼音输入法\n支持中英混输、智能组句与语音输入。"
             : "Version \(version) (\(build))\nPinyin input method for Vibe Voice OSS.\nMixed Chinese/English, smart phrases, and voice input."
@@ -916,7 +916,10 @@ final class InputMethodController: IMKInputController {
 
     override func menu() -> NSMenu! {
         let chinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true
-        let menu = NSMenu(title: "Vibe Type")
+        let menu = NSMenu(title: "灵翰")
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+            ?? "?"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
 
         func item(_ title: String, _ action: Selector) -> NSMenuItem {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
@@ -924,10 +927,30 @@ final class InputMethodController: IMKInputController {
             return item
         }
 
+        let versionItem = NSMenuItem(
+            title: chinese ? "灵翰 \(version)（Build \(build)）" : "LingHan \(version) (Build \(build))",
+            action: nil,
+            keyEquivalent: ""
+        )
+        versionItem.isEnabled = false
+        menu.addItem(versionItem)
+        let engineItem = NSMenuItem(
+            title: chinese
+                ? "拼音引擎：\(rime == nil ? "加载失败" : "已加载")"
+                : "Pinyin engine: \(rime == nil ? "failed" : "loaded")",
+            action: nil,
+            keyEquivalent: ""
+        )
+        engineItem.isEnabled = false
+        menu.addItem(engineItem)
+        menu.addItem(.separator())
         menu.addItem(item(chinese ? "语音输入" : "Voice Input", #selector(toggleVoice(_:))))
         menu.addItem(.separator())
         menu.addItem(item(chinese ? "快捷键说明…" : "Keyboard Shortcuts…", #selector(showHelp(_:))))
-        menu.addItem(item(chinese ? "打开主应用…" : "Open Main App…", #selector(openMainApp(_:))))
+        menu.addItem(item(
+            chinese ? "打开 Vibe Voice OSS 主程序…" : "Open Vibe Voice OSS…",
+            #selector(openMainApp(_:))
+        ))
         menu.addItem(item(chinese ? "日志…" : "Logs…", #selector(openLogsFolder(_:))))
         menu.addItem(item(chinese ? "用户词典…" : "User Lexicon…", #selector(openUserLexicon(_:))))
         menu.addItem(.separator())
@@ -935,7 +958,7 @@ final class InputMethodController: IMKInputController {
             chinese ? "使用说明（GitHub）…" : "Documentation (GitHub)…",
             #selector(openDocumentation(_:))
         ))
-        menu.addItem(item(chinese ? "关于 Vibe Type" : "About Vibe Type", #selector(showAbout(_:))))
+        menu.addItem(item(chinese ? "关于灵翰" : "About LingHan", #selector(showAbout(_:))))
         return menu
     }
 }

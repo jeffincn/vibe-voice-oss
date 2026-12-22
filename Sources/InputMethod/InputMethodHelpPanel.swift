@@ -73,7 +73,7 @@ final class InputMethodHelpPanel {
     }
 
     private static var localizedTitle: String {
-        prefersChinese ? "Vibe Type 快捷键说明" : "Vibe Type Shortcuts"
+        prefersChinese ? "灵翰快捷键说明" : "LingHan Shortcuts"
     }
 
     private static var helpBody: String {
