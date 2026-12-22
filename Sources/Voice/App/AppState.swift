@@ -131,6 +131,7 @@ final class AppState: ObservableObject {
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var connectionMessage = ""
     @Published private(set) var capabilityMessage = ""
+    @Published private(set) var pasteAccess = PasteService.access()
     @Published private(set) var audioLevel: Float = 0
     @Published private(set) var audioBands: AudioBands = .silent
     @Published private(set) var partialTranscript = ""
@@ -160,6 +161,8 @@ final class AppState: ObservableObject {
     private let roleResolver = RoleResolver()
     private let hotKey: HotKeyManager
     private var inputTargetPID: pid_t?
+    private var lastExternalApp: NSRunningApplication?
+    private var activationObserver: AnyCancellable?
     private let inputMethodBridge = InputMethodBridgeStore()
     private var inputMethodRequestID: UUID?
     private var inputMethodMonitorTask: Task<Void, Never>?
@@ -215,6 +218,13 @@ final class AppState: ObservableObject {
 
     init() {
         hotKey = HotKeyManager()
+        // Clicking the menu bar can bring our own app forward before Record is pressed.
+        rememberExternalApp()
+        activationObserver = NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.didActivateApplicationNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.rememberExternalApp() }
+            }
         recorder.onLevel = { [weak self] level in
             Task { @MainActor in
                 guard let self else { return }
@@ -272,6 +282,18 @@ final class AppState: ObservableObject {
         }
     }
 
+    private func rememberExternalApp() {
+        if let app = NSWorkspace.shared.frontmostApplication,
+           app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            lastExternalApp = app
+        }
+    }
+
+    private func capturePasteTarget() {
+        rememberExternalApp()
+        inputTargetPID = lastExternalApp?.isTerminated == false ? lastExternalApp?.processIdentifier : nil
+    }
+
     private func monitorInputMethodBridge() async {
         while !Task.isCancelled {
             _ = inputMethodBridge.recoverInterruptedWork()
@@ -324,10 +346,7 @@ final class AppState: ObservableObject {
         defer { isStartingVoicePipeline = false }
 
         // Remember where to paste when the session ends (before our HUD steals focus).
-        if let application = NSWorkspace.shared.frontmostApplication,
-           application.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            inputTargetPID = application.processIdentifier
-        }
+        capturePasteTarget()
 
         // Cancel any in-flight PTT work.
         if phase.isBusy {
@@ -682,10 +701,7 @@ final class AppState: ObservableObject {
 
         sessionOutputMode = outputMode
 
-        if let application = NSWorkspace.shared.frontmostApplication,
-           application.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            inputTargetPID = application.processIdentifier
-        }
+        capturePasteTarget()
         do {
             try await recorder.start(deviceUID: settings.inputDeviceUID)
             let plan = OutputModePlan(mode: outputMode, capabilities: settings.outputModeCapabilities)
@@ -1040,12 +1056,8 @@ final class AppState: ObservableObject {
                 NSSound(named: "Pop")?.play()
                 try? await Task.sleep(for: .milliseconds(450))
             } catch {
-                stageTiming.finishSession(
-                    outcome: .failed,
-                    message: L10n.t(.pasteFailedNoFocus)
-                )
-                let detail = error.localizedDescription
-                phase = .failed(L10n.t(.pasteFailedDetail, detail))
+                guard snapshot.generation == processingGeneration else { return }
+                reportPasteFailure(error, reformat: false)
                 try? await Task.sleep(for: .milliseconds(650))
             }
             recordingHUD.hide()
@@ -1410,12 +1422,8 @@ final class AppState: ObservableObject {
                     NSSound(named: "Pop")?.play()
                     try? await Task.sleep(for: .milliseconds(450))
                 } catch {
-                    stageTiming.finishSession(
-                        outcome: .failed,
-                        message: L10n.t(.reformatPasteFailed)
-                    )
-                    let detail = error.localizedDescription
-                    phase = .failed(L10n.t(.reformatPasteFailedDetail, detail))
+                    guard generation == processingGeneration else { return }
+                    reportPasteFailure(error, reformat: true)
                     try? await Task.sleep(for: .milliseconds(650))
                 }
                 recordingHUD.hide()
@@ -1517,11 +1525,22 @@ final class AppState: ObservableObject {
         }
     }
 
+    private func reportPasteFailure(_ error: Error, reformat: Bool) {
+        let reason = (error as? PasteError)?.localizedDescription
+            ?? L10n.t(reformat ? .reformatPasteFailed : .pasteFailedNoFocus)
+        stageTiming.finishSession(outcome: .failed, message: reason)
+        refreshPasteAccess()
+        phase = .failed(L10n.t(reformat ? .reformatPasteFailedDetail : .pasteFailedDetail, reason))
+    }
+
+    func refreshPasteAccess() {
+        let current = PasteService.access()
+        if current != pasteAccess { pasteAccess = current }
+    }
+
     func requestPermissions() {
-        let trusted = PasteService.requestAccessibilityIfNeeded(prompt: true)
-        capabilityMessage = trusted
-            ? L10n.t(.accessibilityGranted)
-            : L10n.t(.accessibilityPromptOpened)
+        refreshPasteAccess()
+        if !pasteAccess.canInsert { PasteService.promptIfNeeded() }
         Task { @MainActor in
             guard !isStartingRecording, phase != .recording else { return }
             isStartingRecording = true

@@ -22,7 +22,6 @@ enum TranslationError: LocalizedError {
     case timedOut(seconds: Int)
     case promptCompile(String)
     case insecureEndpoint
-    case japaneseModelTooOld
 
     var errorDescription: String? {
         switch self {
@@ -33,7 +32,6 @@ enum TranslationError: LocalizedError {
         case let .timedOut(seconds): L10n.t(.errLLMTimedOut, seconds)
         case let .promptCompile(detail): L10n.t(.errPromptCompile, detail)
         case .insecureEndpoint: L10n.t(.errInsecureEndpoint)
-        case .japaneseModelTooOld: L10n.t(.japaneseModelRequirement)
         }
     }
 }
@@ -74,27 +72,6 @@ struct TranslationClient: Sendable {
         return lines.first ?? raw.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Returns the first major/minor version-like number in a model identifier.
-    /// The first match avoids mistaking a parameter count such as 35B for a version.
-    static func modelVersion(_ raw: String) -> Double? {
-        let pattern = #"(?<![0-9])([0-9]+)(?:\.([0-9]+))?"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
-              let majorRange = Range(match.range(at: 1), in: raw),
-              let major = Double(raw[majorRange]) else { return nil }
-        guard match.range(at: 2).location != NSNotFound,
-              let minorRange = Range(match.range(at: 2), in: raw),
-              let minor = Double("0." + raw[minorRange]) else {
-            return major
-        }
-        return major + minor
-    }
-
-    static func supportsJapaneseNaturalTranslation(model raw: String) -> Bool {
-        guard let version = modelVersion(raw) else { return false }
-        return version >= 5.6
-    }
-
     /// Derive OpenAI `/v1/models` from a chat-completions URL (`…/v1/chat/completions`).
     /// Mirrors ASR: strip two trailing segments (`chat` + `completions`), then append `models`.
     static func modelsProbeURL(from chatCompletionsURL: URL) -> URL {
@@ -113,10 +90,6 @@ struct TranslationClient: Sendable {
         let model = Self.sanitizeModelName(configuration.model)
         guard !model.isEmpty else {
             throw TranslationError.server(status: 404, message: "未配置翻译模型名。")
-        }
-        if configuration.targetLanguage == "Japanese",
-           !Self.supportsJapaneseNaturalTranslation(model: model) {
-            throw TranslationError.japaneseModelTooOld
         }
         guard let chatURL = URL(string: configuration.endpoint) else {
             throw TranslationError.invalidEndpoint
@@ -356,11 +329,6 @@ struct TranslationClient: Sendable {
             )
             : messages
         let model = Self.sanitizeModelName(configuration.model)
-        if configuration.task == .translate,
-           configuration.targetLanguage == "Japanese",
-           !Self.supportsJapaneseNaturalTranslation(model: model) {
-            throw TranslationError.japaneseModelTooOld
-        }
         let payload = Self.chatCompletionPayload(
             model: model,
             messages: effectiveMessages,

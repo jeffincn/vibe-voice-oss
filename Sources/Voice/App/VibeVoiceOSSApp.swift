@@ -154,6 +154,13 @@ private struct MenuPanel: View {
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
 
+                if !appState.pasteAccess.canInsert && !appState.phase.isBusy {
+                    Button(L10n.t(.openAccessibilitySettings)) {
+                        PasteService.openAccessibilitySettings()
+                    }
+                    .buttonStyle(.link)
+                }
+
                 primaryActionButton
             }
             .appChromeCard()
@@ -444,6 +451,7 @@ private struct MenuPanel: View {
         .padding(12)
         .frame(width: 320)
         .background(AppChrome.canvas)
+        .onAppear { appState.refreshPasteAccess() }
     }
 
     private var primaryActionButton: some View {

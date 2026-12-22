@@ -23,15 +23,14 @@ final class ModeSwitchHUD {
             backing: .buffered,
             defer: false
         )
-        // Same shielding level as CandidateBarWindow so the 中/EN tag is not
-        // buried under Cursor-style floating composers.
-        panel.level = NSWindow.Level(Int(CGShieldingWindowLevel()))
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        // See CandidateBarWindow: `isFloatingPanel` resets level to `.floating`.
         panel.isFloatingPanel = true
+        panel.level = NSWindow.Level(Int(CGShieldingWindowLevel()))
         panel.becomesKeyOnlyIfNeeded = true
         panel.ignoresMouseEvents = true
 
@@ -74,6 +73,7 @@ final class ModeSwitchHUD {
                 frame.origin.x = screen.minX + 4
             }
         }
+        panel.level = NSWindow.Level(Int(CGShieldingWindowLevel()))
         panel.setFrame(frame, display: true)
         chrome.frame = NSRect(origin: .zero, size: frame.size)
 

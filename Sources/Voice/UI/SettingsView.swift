@@ -531,9 +531,7 @@ private struct SettingsForm: View {
                         }
                     }
                     if settings.targetLanguages.contains(where: { $0.id == "ja" }) {
-                        caption(TranslationClient.supportsJapaneseNaturalTranslation(model: settings.translationModel)
-                            ? L10n.t(.japaneseNaturalCaption)
-                            : L10n.t(.japaneseModelRequirement))
+                        caption(L10n.t(.japaneseNaturalCaption))
                     }
                 }
                 .disabled(!settings.llmFeaturesAvailable)
@@ -618,6 +616,14 @@ private struct SettingsForm: View {
     @ViewBuilder
     private var shortcutsSection: some View {
         settingsStack {
+            if appState.pasteAccess.canInsert {
+                caption(L10n.t(.accessibilityGranted))
+            } else {
+                warningCaption(L10n.t(.pastePermissionHelp))
+                secondaryPill(L10n.t(.openAccessibilitySettings)) {
+                    PasteService.openAccessibilitySettings()
+                }
+            }
             settingsCard {
                 VStack(alignment: .leading, spacing: 10) {
                     let unavailable = appState.unavailableShortcuts
@@ -678,6 +684,10 @@ private struct SettingsForm: View {
                 }
                 Spacer(minLength: 0)
             }
+        }
+        .onAppear { appState.refreshPasteAccess() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            appState.refreshPasteAccess()
         }
     }
 

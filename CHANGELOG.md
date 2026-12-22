@@ -2,6 +2,17 @@
 
 ## Vibe Voice OSS 0.8.0
 
+### Build 104
+
+- **Automatic paste:** Claude Desktop (including Code), Codex, Ghostty, Terminal, iTerm2 and other detected Electron editors use ⌘V instead of direct text replacement. The app checks that the target is active before sending ⌘V.
+- **Permissions:** The voice app now appears as **Vibe Voice OSS** in System Settings, distinct from the **Vibe Type** input method. If automatic insertion is unavailable, the menu links to Accessibility settings and the transcript remains available to paste manually.
+- **Japanese output:** The configured translation model can produce Japanese without a version number in its name. The previous 5.6 minimum no longer blocks connection checks or translation.
+- **Bluetooth recording:** Recording recovers when a Bluetooth audio change interrupts microphone input. Live captions retain buffered audio while the connection is being established.
+- **Vibe Type (build 49):** Keep the candidate bar and language indicator above floating editor windows.
+- **Tests:** Store test data in a temporary directory so timing tests cannot clear the installed app’s history.
+
+**Upgrade note:** If you changed signing certificates and automatic paste stopped working, remove the previous entry in System Settings → Privacy & Security → Accessibility. Add `/Applications/Vibe Voice OSS.app`, enable it, then quit and reopen the app.
+
 ### Professional role context
 
 - Add a dedicated **Roles** panel with editable professional background, terminology, and expression rules.

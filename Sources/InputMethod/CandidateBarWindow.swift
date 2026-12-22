@@ -281,10 +281,6 @@ final class CandidateBarWindow {
             backing: .buffered,
             defer: false
         )
-        // Match Squirrel: Cursor / Electron floating composer panels sit above
-        // `.floating`, so a normal palette level gets painted over and only the
-        // rightmost candidates peek out. Shielding level keeps the strip on top.
-        panel.level = NSWindow.Level(Int(CGShieldingWindowLevel()))
         panel.isOpaque = false
         panel.backgroundColor = .clear
         // Window shadow follows the rectangular frame and shows as a hard black
@@ -292,7 +288,11 @@ final class CandidateBarWindow {
         panel.hasShadow = false
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        // `isFloatingPanel = true` forces `.floating` (level 3). Set it first, then
+        // raise to shielding — otherwise Cursor / Electron composers paint over us
+        // and only the rightmost candidates peek out (same trap as ModeSwitchHUD).
         panel.isFloatingPanel = true
+        panel.level = NSWindow.Level(Int(CGShieldingWindowLevel()))
         panel.becomesKeyOnlyIfNeeded = true
 
         shell.wantsLayer = true
@@ -383,6 +383,9 @@ final class CandidateBarWindow {
                 frame.origin.x = screen.minX + 4
             }
         }
+        // Re-assert after layout: AppKit can clamp a nonactivating panel back to
+        // `.floating` when the frame changes under a floating host window.
+        panel.level = NSWindow.Level(Int(CGShieldingWindowLevel()))
         panel.setFrame(frame, display: true)
         updateRoundedShadow(for: frame.size)
         panel.orderFrontRegardless()
