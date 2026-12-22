@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import NaturalLanguage
+import OSLog
 @preconcurrency import InputMethodKit
 import VibeVoiceShared
 import VibeVoicePinyin
@@ -13,6 +14,38 @@ import VibeVoicePinyin
 /// digits / ←→ / Tab / Shift+Tab address that display order (mapped back via
 /// `engineIndex`). All other keys — including Shift ascii toggle, punctuation,
 /// Escape, Return, paging — go through librime unchanged.
+private enum BridgeNotificationRelay {
+    static let localNotification = Notification.Name("VibeVoiceInputMethodBridgeChanged")
+    private static let registerOnce: Void = {
+        InputMethodBridgeStore.notificationName.withCString { name in
+            guard let cfName = CFStringCreateWithCString(
+                nil,
+                name,
+                CFStringBuiltInEncodings.UTF8.rawValue
+            ) else { return }
+            CFNotificationCenterAddObserver(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                nil,
+                { _, _, _, _, _ in
+                    DispatchQueue.main.async {
+                        NotificationCenter.default.post(
+                            name: BridgeNotificationRelay.localNotification,
+                            object: nil
+                        )
+                    }
+                },
+                cfName,
+                nil,
+                .deliverImmediately
+            )
+        }
+    }()
+
+    static func ensureRegistered() {
+        _ = registerOnce
+    }
+}
+
 final class InputMethodController: IMKInputController {
     private let bridge = InputMethodBridgeStore()
     private let rime = VibeVoiceRimeEngine()
@@ -28,6 +61,9 @@ final class InputMethodController: IMKInputController {
     private var bridgeTimer: Timer?
     private let voiceSessionID = UUID()
     private var deliveredRequestID: UUID?
+    private var inFlightDeliveryRequestID: UUID?
+    private var lastSessionPublishAt = Date.distantPast
+    private static let bridgeLog = Logger(subsystem: "app.vibevoice.oss.inputmethod.pinyin", category: "bridge")
     private var composing = ""
     private var displayed: [RimeCandidate] = []
     /// Absolute index into `displayed`.
@@ -56,26 +92,97 @@ final class InputMethodController: IMKInputController {
         ExternalLexicon.shared.ensureLoaded()
     }
 
-    deinit { bridgeTimer?.invalidate() }
+    deinit {
+        bridgeTimer?.invalidate()
+        NotificationCenter.default.removeObserver(
+            self,
+            name: BridgeNotificationRelay.localNotification,
+            object: nil
+        )
+    }
 
     /// IMK only delivers keyDown by default; Shift / Caps Lock arrive as flagsChanged.
     override func recognizedEvents(_ sender: Any!) -> Int {
         Int(NSEvent.EventTypeMask([.keyDown, .flagsChanged]).rawValue)
     }
 
+    private static func documentSnapshot(of target: IMKTextInput) -> IMKDocumentSnapshot {
+        let selection = target.selectedRange()
+        return IMKDocumentSnapshot(
+            selectedLocation: selection.location,
+            selectedLength: selection.length,
+            documentLength: target.length()
+        )
+    }
+
     @objc private func pollBridge() {
         guard let state = bridge.load(), state.canDeliver(to: voiceSessionID),
-              state.requestID != deliveredRequestID, !IsSecureEventInputEnabled(),
+              state.requestID != deliveredRequestID,
+              state.requestID != inFlightDeliveryRequestID,
+              !IsSecureEventInputEnabled(),
               let target = client() else { return }
-        insertCommitted(state.text, client: target)
-        deliveredRequestID = state.requestID
-        bridge.markConsumed(state)
+
+        inFlightDeliveryRequestID = state.requestID
+        let bundleID = target.bundleIdentifier() ?? "<nil>"
+        let before = Self.documentSnapshot(of: target)
+        let text = state.text
+
+        // Stage 1: direct insertText (fast path — works natively in Antigravity/AppKit).
+        insertCommitted(text, client: target)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.07) { [weak self] in
+            guard let self else { return }
+            let after1 = Self.documentSnapshot(of: target)
+            Self.bridgeLog.notice(
+                "IMK deliver stage=direct bundle=\(bundleID, privacy: .public) before=(\(before.selectedLocation),\(before.documentLength)) after=(\(after1.selectedLocation),\(after1.documentLength)) chars=\(text.count) multiline=\(text.contains("\n"))"
+            )
+            if InputMethodDeliveryVerification.didClientMutate(before: before, after: after1) {
+                self.deliveredRequestID = state.requestID
+                self.inFlightDeliveryRequestID = nil
+                self.bridge.markConsumed(state)
+                return
+            }
+
+            // Stage 2: wrap insertText inside an active composition session
+            // (setMarkedText -> insertText), matching how Pinyin commits in Chromium/Codex.
+            let marker = InputMethodDeliveryVerification.compositionPreviewMarker(for: text)
+            target.setMarkedText(
+                marker,
+                selectionRange: NSRange(location: (marker as NSString).length, length: 0),
+                replacementRange: NSRange(location: NSNotFound, length: 0)
+            )
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
+                guard let self else { return }
+                self.insertCommitted(text, client: target)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.07) { [weak self] in
+                    guard let self else { return }
+                    let after2 = Self.documentSnapshot(of: target)
+                    Self.bridgeLog.notice(
+                        "IMK deliver stage=composed bundle=\(bundleID, privacy: .public) before=(\(before.selectedLocation),\(before.documentLength)) after=(\(after2.selectedLocation),\(after2.documentLength)) chars=\(text.count) multiline=\(text.contains("\n"))"
+                    )
+                    self.deliveredRequestID = state.requestID
+                    self.inFlightDeliveryRequestID = nil
+                    if InputMethodDeliveryVerification.didClientMutate(before: before, after: after2) {
+                        self.bridge.markConsumed(state)
+                    } else {
+                        _ = self.bridge.update(.failed, from: state, text: "", message: "imk_rejected")
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Key handling (Squirrel-style)
 
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let event else { return false }
+        if Date().timeIntervalSince(lastSessionPublishAt) >= 5 {
+            bridge.publishActiveSession(
+                sessionID: voiceSessionID,
+                clientBundleID: (sender as? IMKTextInput)?.bundleIdentifier()
+            )
+            lastSessionPublishAt = Date()
+        }
         if IsSecureEventInputEnabled() {
             writingContext = nil
             sessionContext = ""
@@ -557,18 +664,43 @@ final class InputMethodController: IMKInputController {
         // librime expectations regardless of the system input source order.
         (sender as? IMKTextInput)?.overrideKeyboard(withKeyboardNamed: "com.apple.keylayout.ABC")
         super.activateServer(sender)
+        BridgeNotificationRelay.ensureRegistered()
+        bridge.publishActiveSession(
+            sessionID: voiceSessionID,
+            clientBundleID: (sender as? IMKTextInput)?.bundleIdentifier()
+        )
+        lastSessionPublishAt = Date()
+        NotificationCenter.default.removeObserver(
+            self,
+            name: BridgeNotificationRelay.localNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(pollBridge),
+            name: BridgeNotificationRelay.localNotification,
+            object: nil
+        )
         // A scheduled timer retains its target. Keep only the active input
         // client polling; an old controller must never consume a new result.
         bridgeTimer?.invalidate()
         bridgeTimer = Timer.scheduledTimer(
-            timeInterval: 0.15, target: self, selector: #selector(pollBridge),
+            timeInterval: 0.05, target: self, selector: #selector(pollBridge),
             userInfo: nil, repeats: true
         )
+        pollBridge()
     }
 
     override func deactivateServer(_ sender: Any!) {
         bridgeTimer?.invalidate()
         bridgeTimer = nil
+        inFlightDeliveryRequestID = nil
+        NotificationCenter.default.removeObserver(
+            self,
+            name: BridgeNotificationRelay.localNotification,
+            object: nil
+        )
+        bridge.clearActiveSession(sessionID: voiceSessionID)
         MainActor.assumeIsolated { ModeSwitchHUD.shared.hide() }
         hideCandidates()
         commitComposition(sender)
@@ -950,9 +1082,12 @@ final class InputMethodController: IMKInputController {
         let bundleID = "app.vibevoice.oss.macos"
         let config = NSWorkspace.OpenConfiguration()
         config.activates = sender != nil
-        let installed = URL(fileURLWithPath: "/Applications/Vibe Voice OSS.app")
-        if Bundle(url: installed)?.bundleIdentifier == bundleID {
-            NSWorkspace.shared.openApplication(at: installed, configuration: config)
+        let installedLinghan = URL(fileURLWithPath: "/Applications/Linghan.app")
+        let installedLegacy = URL(fileURLWithPath: "/Applications/Vibe Voice OSS.app")
+        if Bundle(url: installedLinghan)?.bundleIdentifier == bundleID {
+            NSWorkspace.shared.openApplication(at: installedLinghan, configuration: config)
+        } else if Bundle(url: installedLegacy)?.bundleIdentifier == bundleID {
+            NSWorkspace.shared.openApplication(at: installedLegacy, configuration: config)
         } else if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
             NSWorkspace.shared.openApplication(at: url, configuration: config)
         }

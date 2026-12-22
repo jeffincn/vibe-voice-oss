@@ -106,16 +106,16 @@ enum PasteService {
         try Task.checkCancellation()
         guard target.isActive else { throw PasteError.targetUnavailable }
 
-        if AXIsProcessTrusted(), pasteUsingAccessibilityMenu(processIdentifier: target.processIdentifier) {
-            try? await Task.sleep(for: .milliseconds(800))
-            restoreIfUnchanged(snapshot: snapshot, expected: text)
-            return .pasteboard
-        }
-
         if CGPreflightPostEventAccess(), let method = try? await postCmdV() {
             try? await Task.sleep(for: .milliseconds(800))
             restoreIfUnchanged(snapshot: snapshot, expected: text)
             return method
+        }
+
+        if AXIsProcessTrusted(), pasteUsingAccessibilityMenu(processIdentifier: target.processIdentifier) {
+            try? await Task.sleep(for: .milliseconds(800))
+            restoreIfUnchanged(snapshot: snapshot, expected: text)
+            return .pasteboard
         }
 
         if AXIsProcessTrusted(), let method = try? appleScriptCmdV() {

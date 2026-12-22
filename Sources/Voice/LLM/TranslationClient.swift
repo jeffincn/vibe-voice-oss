@@ -50,6 +50,12 @@ struct TranslationClient: Sendable {
                 }
             }
             let message: Message
+            let finishReason: String?
+
+            enum CodingKeys: String, CodingKey {
+                case message
+                case finishReason = "finish_reason"
+            }
         }
         let choices: [Choice]
     }
@@ -59,6 +65,16 @@ struct TranslationClient: Sendable {
             let id: String
         }
         let data: [Model]
+    }
+
+    static func shouldRetryWithHigherMaxTokens(
+        cleanedContent: String,
+        reasoningContent: String?,
+        finishReason: String?
+    ) -> Bool {
+        guard cleanedContent.isEmpty else { return false }
+        if finishReason == "length" { return true }
+        return !(reasoningContent ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     /// Collapse pasted multi-line model IDs (common when copying from model lists).
@@ -320,7 +336,7 @@ struct TranslationClient: Sendable {
                     "content": "Translate into \(configuration.targetLanguage) now. Source:\n\n\(text)"
                 ]
             ]
-            maxTokens = 1024
+            maxTokens = 4096
             temperature = 0.1
         }
         let effectiveMessages = configuration.task == .optimizePrompt
@@ -329,51 +345,64 @@ struct TranslationClient: Sendable {
             )
             : messages
         let model = Self.sanitizeModelName(configuration.model)
-        let payload = Self.chatCompletionPayload(
-            model: model,
-            messages: effectiveMessages,
-            temperature: temperature,
-            topP: 0.8,
-            maxTokens: maxTokens,
-            endpoint: configuration.endpoint
-        )
-        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw TranslationError.invalidResponse
-        }
-        guard (200..<300).contains(http.statusCode) else {
-            let message = HTTPErrorBody.summarize(data)
-            throw TranslationError.server(
-                status: http.statusCode,
-                message: Self.authHintIfNeeded(
-                    status: http.statusCode,
-                    host: url.host,
-                    body: message,
-                    model: model,
-                    endpoint: configuration.endpoint
-                )
+        func executeAttempt(maxTokens: Int) async throws -> (choice: ChatResponse.Choice, raw: String) {
+            let payload = Self.chatCompletionPayload(
+                model: model,
+                messages: effectiveMessages,
+                temperature: temperature,
+                topP: 0.8,
+                maxTokens: maxTokens,
+                endpoint: configuration.endpoint
             )
-        }
-        guard let chat = try? JSONDecoder().decode(ChatResponse.self, from: data),
-              let message = chat.choices.first?.message else {
-            throw TranslationError.invalidResponse
-        }
-        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let usage = TokenUsage.parse(object["usage"]) {
-            onUsage?(usage)
+            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw TranslationError.invalidResponse
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                let message = HTTPErrorBody.summarize(data)
+                throw TranslationError.server(
+                    status: http.statusCode,
+                    message: Self.authHintIfNeeded(
+                        status: http.statusCode,
+                        host: url.host,
+                        body: message,
+                        model: model,
+                        endpoint: configuration.endpoint
+                    )
+                )
+            }
+            guard let chat = try? JSONDecoder().decode(ChatResponse.self, from: data),
+                  let choice = chat.choices.first else {
+                throw TranslationError.invalidResponse
+            }
+            if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let usage = TokenUsage.parse(object["usage"]) {
+                onUsage?(usage)
+            }
+            return (choice, choice.message.content ?? "")
         }
 
-        let raw = message.content ?? ""
+        let first = try await executeAttempt(maxTokens: maxTokens)
         if configuration.task == .smartRoute {
-            let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleaned.isEmpty else { throw TranslationError.emptyText }
-            return cleaned
+            let cleaned = first.raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty { return cleaned }
+            if Self.shouldRetryWithHigherMaxTokens(
+                cleanedContent: cleaned,
+                reasoningContent: first.choice.message.reasoningContent,
+                finishReason: first.choice.finishReason
+            ) {
+                let retry = try await executeAttempt(maxTokens: max(maxTokens * 2, 8192))
+                let retryCleaned = retry.raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !retryCleaned.isEmpty { return retryCleaned }
+            }
+            throw TranslationError.emptyText
         }
         if configuration.task == .optimizePrompt {
             // Stage 1 cleanup → parse IR → Stage 2 local Target Adapter
-            let irText = Self.sanitizeIRModelOutput(raw)
+            let irText = Self.sanitizeIRModelOutput(first.raw)
             do {
                 return try PromptCompiler.compile(irRaw: irText, target: configuration.promptTarget)
             } catch let error as PromptCompilerError {
@@ -383,9 +412,18 @@ struct TranslationClient: Sendable {
             }
         }
 
-        let cleaned = Self.sanitizeModelOutput(raw)
-        guard !cleaned.isEmpty else { throw TranslationError.emptyText }
-        return cleaned
+        let cleaned = Self.sanitizeModelOutput(first.raw)
+        if !cleaned.isEmpty { return cleaned }
+        if Self.shouldRetryWithHigherMaxTokens(
+            cleanedContent: cleaned,
+            reasoningContent: first.choice.message.reasoningContent,
+            finishReason: first.choice.finishReason
+        ) {
+            let retry = try await executeAttempt(maxTokens: max(maxTokens * 2, 8192))
+            let retryCleaned = Self.sanitizeModelOutput(retry.raw)
+            if !retryCleaned.isEmpty { return retryCleaned }
+        }
+        throw TranslationError.emptyText
     }
 
     static func withCustomSystemPrompt(_ base: String, custom: String) -> String {

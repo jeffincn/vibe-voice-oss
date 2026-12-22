@@ -775,6 +775,12 @@ struct SemanticFormatterClient: Sendable {
                 }
             }
             let message: Message
+            let finishReason: String?
+
+            enum CodingKeys: String, CodingKey {
+                case message
+                case finishReason = "finish_reason"
+            }
         }
         let choices: [Choice]
     }
@@ -826,67 +832,84 @@ struct SemanticFormatterClient: Sendable {
         switch configuration.mode {
         case .clean:
             temperature = 0.2
-            maxTokens = 1024
+            maxTokens = 2048
         case .ultraConcise:
             temperature = 0.25
-            maxTokens = 1024
+            maxTokens = 2048
         case .structured:
             temperature = 0.35
-            maxTokens = 2048
+            maxTokens = 4096
         case .rewrite:
             temperature = 0.45
-            maxTokens = 3072
+            maxTokens = 4096
         }
 
-        let payload = TranslationClient.chatCompletionPayload(
-            model: configuration.model,
-            messages: SemanticFormatter.formattingMessages(
-                transcript: text,
-                mode: configuration.mode,
-                outputLanguageDirective: configuration.outputLanguageDirective,
-                useEmoji: configuration.useEmoji,
-                customSystemPrompt: configuration.customSystemPrompt,
-                roleContextPrompt: configuration.roleContextPrompt
-            ),
-            temperature: temperature,
-            topP: 0.85,
-            maxTokens: maxTokens,
-            endpoint: configuration.endpoint
-        )
-        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
-
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw SemanticFormatterError.invalidResponse
-        }
-        guard (200..<300).contains(http.statusCode) else {
-            let message = HTTPErrorBody.summarize(data)
-            throw SemanticFormatterError.server(
-                status: http.statusCode,
-                message: TranslationClient.authHintIfNeeded(
-                    status: http.statusCode,
-                    host: url.host,
-                    body: message,
-                    model: configuration.model,
-                    endpoint: configuration.endpoint
-                )
+        func executeAttempt(maxTokens: Int) async throws -> (choice: ChatResponse.Choice, stripped: String) {
+            let payload = TranslationClient.chatCompletionPayload(
+                model: configuration.model,
+                messages: SemanticFormatter.formattingMessages(
+                    transcript: text,
+                    mode: configuration.mode,
+                    outputLanguageDirective: configuration.outputLanguageDirective,
+                    useEmoji: configuration.useEmoji,
+                    customSystemPrompt: configuration.customSystemPrompt,
+                    roleContextPrompt: configuration.roleContextPrompt
+                ),
+                temperature: temperature,
+                topP: 0.85,
+                maxTokens: maxTokens,
+                endpoint: configuration.endpoint
             )
-        }
-        guard let chat = try? JSONDecoder().decode(ChatResponse.self, from: data),
-              let message = chat.choices.first?.message else {
-            throw SemanticFormatterError.invalidResponse
-        }
-        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let usage = TokenUsage.parse(object["usage"]) {
-            onUsage?(usage)
+            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw SemanticFormatterError.invalidResponse
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                let message = HTTPErrorBody.summarize(data)
+                throw SemanticFormatterError.server(
+                    status: http.statusCode,
+                    message: TranslationClient.authHintIfNeeded(
+                        status: http.statusCode,
+                        host: url.host,
+                        body: message,
+                        model: configuration.model,
+                        endpoint: configuration.endpoint
+                    )
+                )
+            }
+            guard let chat = try? JSONDecoder().decode(ChatResponse.self, from: data),
+                  let choice = chat.choices.first else {
+                throw SemanticFormatterError.invalidResponse
+            }
+            if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let usage = TokenUsage.parse(object["usage"]) {
+                onUsage?(usage)
+            }
+
+            let raw = choice.message.content ?? ""
+            let cleaned = TranslationClient.sanitizeModelOutput(raw)
+            let stripped = Self.stripLanguageMetaLines(Self.stripWrappingCodeFence(cleaned))
+            return (choice, stripped)
         }
 
-        let raw = message.content ?? ""
-        let cleaned = TranslationClient.sanitizeModelOutput(raw)
-        let stripped = Self.stripLanguageMetaLines(Self.stripWrappingCodeFence(cleaned))
-        guard !stripped.isEmpty else { throw SemanticFormatterError.emptyText }
-        // Models often ignore layout instructions and return one long line; restore breaks.
-        return SemanticFormatter.ensureParagraphOutput(stripped, mode: configuration.mode)
+        let first = try await executeAttempt(maxTokens: maxTokens)
+        if !first.stripped.isEmpty {
+            // Models often ignore layout instructions and return one long line; restore breaks.
+            return SemanticFormatter.ensureParagraphOutput(first.stripped, mode: configuration.mode)
+        }
+        if TranslationClient.shouldRetryWithHigherMaxTokens(
+            cleanedContent: first.stripped,
+            reasoningContent: first.choice.message.reasoningContent,
+            finishReason: first.choice.finishReason
+        ) {
+            let retry = try await executeAttempt(maxTokens: max(maxTokens * 2, 8192))
+            if !retry.stripped.isEmpty {
+                return SemanticFormatter.ensureParagraphOutput(retry.stripped, mode: configuration.mode)
+            }
+        }
+        throw SemanticFormatterError.emptyText
     }
 
     /// Drop leaked prompt meta such as `[要求的输出语言：简体中文]`.

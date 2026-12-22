@@ -193,10 +193,10 @@ private struct HUDStopNSButton: NSViewRepresentable {
         button.contentTintColor = .white
         button.focusRingType = .none
         button.wantsLayer = true
-        button.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.92).cgColor
+        button.layer?.backgroundColor = NSColor(calibratedRed: 0.07, green: 0.09, blue: 0.13, alpha: 0.84).cgColor
         button.layer?.cornerRadius = size / 2
         button.layer?.borderWidth = 1
-        button.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        button.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
         button.toolTip = L10n.t(.stopAndCancel)
         button.setAccessibilityLabel(L10n.t(.stopAndCancel))
         button.target = context.coordinator
@@ -496,6 +496,35 @@ private struct HUDFrostedGlass: NSViewRepresentable {
     }
 }
 
+enum HUDLayoutMetrics {
+    static let compactWidth: CGFloat = 400
+    static let compactHeight: CGFloat = 84
+    static let expandedWidth: CGFloat = 488
+    static let minExpandedHeight: CGFloat = 108
+    static let maxExpandedHeight: CGFloat = 244
+
+    static func bubbleSize(for text: String) -> CGSize {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return CGSize(width: compactWidth, height: compactHeight)
+        }
+        let formatted = SemanticFormatter.insertSentenceLineBreaks(trimmed)
+        let segments = formatted.split(separator: "\n", omittingEmptySubsequences: false)
+        var estimatedLines = 0
+        for segment in segments {
+            // Weight CJK/wide scalars ~2x relative to Latin characters (~40 narrow units per line).
+            var units = 0
+            for scalar in segment.unicodeScalars {
+                units += scalar.value >= 0x1100 ? 2 : 1
+            }
+            estimatedLines += max(1, Int(ceil(Double(max(1, units)) / 40.0)))
+        }
+        let clampedLines = min(7, max(1, estimatedLines))
+        let height = min(maxExpandedHeight, max(minExpandedHeight, 52 + CGFloat(clampedLines) * 27))
+        return CGSize(width: expandedWidth, height: height)
+    }
+}
+
 private struct RecordingHUDView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -503,27 +532,20 @@ private struct RecordingHUDView: View {
     let onCopy: () -> Void
 
     /// Nine waveform bars inside the input pill (Typeless hero reference).
-    /// Idle = equal dots; speaking = stretch into capsule bars with a center peak.
+    /// Idle = airy breathing dots; speaking = stretch into capsule bars with a center peak.
     private let barCount = 9
-    private let barWidth: CGFloat = 8
+    private let barWidth: CGFloat = 7
     private let barSpacing: CGFloat = 6
-    /// Waveform capsule — Option C dock (240–280pt).
-    private let pillHeight: CGFloat = 60
-    private let pillWidth: CGFloat = 260
-    private let pillBarInset: CGFloat = 10
+    /// Sleeker waveform capsule dock.
+    private let pillHeight: CGFloat = 54
+    private let pillWidth: CGFloat = 248
+    private let pillBarInset: CGFloat = 9
     /// Secondary Copy is intentionally smaller than primary Stop.
-    private let copyButtonSize: CGFloat = 50
-    private let stopButtonSize: CGFloat = 60
+    private let copyButtonSize: CGFloat = 46
+    private let stopButtonSize: CGFloat = 54
     /// Live caption fills most of the glass display panel; overflow scrolls.
     private let captionLineCount = 8
-    private let captionFontSize: CGFloat = 19
-    private var captionLineHeight: CGFloat { captionFontSize * 1.4 }
-    private var captionBodyHeight: CGFloat { captionLineHeight * CGFloat(captionLineCount) }
-    /// Status chrome + caption body + tight edge insets for the glass bubble.
-    private var displayBubbleHeight: CGFloat {
-        // status row (~22) + gap (6) + caption + top/bottom padding (10+12)
-        22 + 6 + captionBodyHeight + 22
-    }
+    private let captionFontSize: CGFloat = 18
     /// Extra inset so soft shadows are not clipped by the panel bounds.
     private let shadowBleed: CGFloat = 36
 
@@ -536,30 +558,33 @@ private struct RecordingHUDView: View {
         let secondary = appState.hudSecondary
         let bands = appState.audioBands
         let level = max(appState.audioLevel, bands.overall)
+        let activity = Self.activity(from: level)
         let partial = appState.partialTranscript
         let stable = appState.stableTranscript
         let showDisplay = shouldShowDisplay(phase: phase, partial: partial)
+        let bubbleSize = HUDLayoutMetrics.bubbleSize(for: partial)
         let canCopy = !partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         glassRoot {
-            VStack(spacing: 14) {
+            VStack(spacing: 12) {
                 if showDisplay {
                     displayBubble(
                         partial: partial,
                         stable: stable,
                         primary: primary,
                         secondary: secondary,
-                        phase: phase
+                        phase: phase,
+                        activity: activity
                     )
-                    .frame(height: displayBubbleHeight)
-                    .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .bottom)))
+                    .frame(width: bubbleSize.width, height: bubbleSize.height)
+                    .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.82), value: bubbleSize)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
                 }
 
-                // Option C: waveform | Copy 50pt | Stop 60pt
+                // Option C: waveform | Copy 46pt | Stop 54pt
                 HStack(spacing: 12) {
                     TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: reduceMotion)) { timeline in
                         let time = reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate
-                        let activity = Self.activity(from: level)
                         waveformPill(phase: phase, activity: activity, bands: bands, time: time)
                     }
 
@@ -591,7 +616,7 @@ private struct RecordingHUDView: View {
         .padding(shadowBleed)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(accessibilityLabel(primary: primary, secondary: secondary, phase: phase, partial: partial))
-        .frame(width: 640, height: showDisplay ? 460 : 220)
+        .frame(width: 640, height: showDisplay ? 460 : 220, alignment: .bottom)
     }
 
     @ViewBuilder
@@ -642,14 +667,15 @@ private struct RecordingHUDView: View {
         primary: String,
         secondary: String?,
         phase: AppState.Phase,
-        showStatusChrome: Bool
+        showStatusChrome: Bool,
+        activity: CGFloat
     ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             if showStatusChrome {
-                TimelineView(.animation(minimumInterval: reduceMotion ? 1 : 1.0 / 20.0, paused: reduceMotion)) { timeline in
+                TimelineView(.animation(minimumInterval: reduceMotion ? 1 : 1.0 / 24.0, paused: reduceMotion)) { timeline in
                     let time = reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate
                     let status = statusCaption(phase: phase, time: time, primary: primary, secondary: secondary)
-                    statusHeader(text: status, phase: phase, time: time)
+                    statusHeader(text: status, phase: phase, time: time, activity: activity)
                 }
             }
 
@@ -657,25 +683,115 @@ private struct RecordingHUDView: View {
                 if !showStatusChrome {
                     Text(statusCaption(phase: phase, time: 0, primary: primary, secondary: secondary))
                         .font(.system(size: captionFontSize, weight: .semibold, design: .rounded))
-                        .foregroundStyle(Color.white.opacity(0.7))
+                        .foregroundStyle(Color.white.opacity(0.75))
                         .lineLimit(captionLineCount)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 } else {
-                    Text(waitingBodyHint(phase: phase))
-                        .font(.system(size: 17, weight: .medium, design: .rounded))
-                        .foregroundStyle(Color.white.opacity(0.6))
-                        .lineLimit(captionLineCount)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    TimelineView(.animation(minimumInterval: reduceMotion ? 1 : 1.0 / 24.0, paused: reduceMotion)) { timeline in
+                        let time = reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate
+                        let breath = reduceMotion ? 0.72 : (0.66 + 0.20 * ((sin(time * 2.4) + 1) / 2))
+                        HStack(spacing: 10) {
+                            Text(waitingBodyHint(phase: phase))
+                                .font(.system(size: 16, weight: .medium, design: .rounded))
+                                .foregroundStyle(Color.white.opacity(breath))
+                                .lineLimit(1)
+                            listeningDots(time: time, phase: phase, activity: activity)
+                            Spacer(minLength: 0)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    }
                 }
             } else {
-                subtitleText(partial: display, stable: stable)
+                subtitleText(partial: display, stable: stable, phase: phase)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .padding(.horizontal, 22)
-        // Flush status chrome to the top edge of the glass panel; keep a bit more bottom inset.
-        .padding(.top, 10)
+        .padding(.horizontal, 20)
+        .padding(.top, 12)
         .padding(.bottom, 12)
+    }
+
+    private func listeningDots(time: TimeInterval, phase: AppState.Phase, activity: CGFloat) -> some View {
+        let dotColor: Color = {
+            switch phase {
+            case .recording:
+                return Color(red: 0.44, green: 0.94, blue: 0.90)
+            case .failed:
+                return Color.orange
+            case .success:
+                return Color(red: 0.25, green: 0.88, blue: 0.62)
+            default:
+                return Color(red: 0.46, green: 0.78, blue: 1.0)
+            }
+        }()
+        return HStack(spacing: 5) {
+            ForEach(0..<3, id: \.self) { index in
+                let wave = reduceMotion ? 0.5 : (sin(time * 4.2 - Double(index) * 0.75) + 1) / 2
+                let lift = reduceMotion ? 0 : -CGFloat(wave) * (2.5 + activity * 3.0)
+                Circle()
+                    .fill(dotColor.opacity(0.45 + wave * 0.45))
+                    .frame(width: 5, height: 5)
+                    .offset(y: lift)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func ambientAuroraOverlay(cornerRadius: CGFloat, phase: AppState.Phase, activity: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let isProcessing: Bool = {
+            switch phase {
+            case .finalizing, .transcribing, .structuring, .translating, .optimizing, .routing:
+                return true
+            default:
+                return false
+            }
+        }()
+        return TimelineView(.animation(minimumInterval: reduceMotion ? 1 : 1.0 / 30.0, paused: reduceMotion)) { timeline in
+            let time = reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate
+            let drift = reduceMotion ? 0 : CGFloat(sin(time * 1.1)) * 36
+            let glowOpacity = reduceMotion
+                ? 0.10
+                : (isProcessing ? 0.14 + 0.06 * ((sin(time * 2.2) + 1) / 2) : 0.10 + Double(activity) * 0.22)
+            let rimHighlight = 0.22 + Double(activity) * 0.28
+
+            ZStack {
+                shape
+                    .fill(Color.clear)
+                    .overlay(alignment: .bottom) {
+                        Ellipse()
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        Color(red: 0.18, green: 0.83, blue: 0.75).opacity(glowOpacity),
+                                        Color(red: 0.22, green: 0.74, blue: 0.97).opacity(glowOpacity * 0.9),
+                                        Color(red: 0.51, green: 0.55, blue: 0.97).opacity(glowOpacity * 0.75),
+                                    ],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: 340, height: 64)
+                            .offset(x: drift, y: 30)
+                            .blur(radius: 26)
+                    }
+                    .clipShape(shape)
+
+                shape
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(0.28),
+                                Color(red: 0.18, green: 0.83, blue: 0.75).opacity(rimHighlight),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1
+                    )
+            }
+            .allowsHitTesting(false)
+        }
     }
 
     @ViewBuilder
@@ -684,36 +800,42 @@ private struct RecordingHUDView: View {
         stable: String,
         primary: String,
         secondary: String?,
-        phase: AppState.Phase
+        phase: AppState.Phase,
+        activity: CGFloat
     ) -> some View {
         let display = partial.trimmingCharacters(in: .whitespacesAndNewlines)
         let waiting = display.isEmpty
         let showStatusChrome = shouldShowStatusChrome(phase: phase)
+        let cornerRadius: CGFloat = 26
 
         if #available(macOS 26, *) {
             displayTextContent(
                 display: display, waiting: waiting, stable: stable,
                 primary: primary, secondary: secondary,
-                phase: phase, showStatusChrome: showStatusChrome
+                phase: phase, showStatusChrome: showStatusChrome,
+                activity: activity
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .glassEffect(
                 .regular.interactive(),
-                in: .rect(cornerRadius: 32)
+                in: .rect(cornerRadius: cornerRadius)
             )
+            .overlay {
+                ambientAuroraOverlay(cornerRadius: cornerRadius, phase: phase, activity: activity)
+            }
         } else {
-            let glassShape = RoundedRectangle(cornerRadius: 32, style: .continuous)
+            let glassShape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
 
             ZStack(alignment: .topLeading) {
                 glassShape
                     .fill(Color.black.opacity(0.001))
-                    .shadow(color: Color.black.opacity(0.28), radius: 40, y: 18)
+                    .shadow(color: Color.black.opacity(0.22), radius: 32, y: 14)
 
-                HUDFrostedGlass(cornerRadius: 32)
+                HUDFrostedGlass(cornerRadius: cornerRadius)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .overlay {
                         glassShape
-                            .fill(Color(red: 0.18, green: 0.14, blue: 0.10).opacity(0.18))
+                            .fill(Color(red: 0.08, green: 0.11, blue: 0.16).opacity(0.26))
                             .allowsHitTesting(false)
                     }
                     .overlay {
@@ -721,9 +843,9 @@ private struct RecordingHUDView: View {
                             .fill(
                                 LinearGradient(
                                     stops: [
-                                        .init(color: Color.white.opacity(0.10), location: 0),
+                                        .init(color: Color.white.opacity(0.14), location: 0),
                                         .init(color: Color.white.opacity(0.02), location: 0.35),
-                                        .init(color: Color.clear, location: 0.7),
+                                        .init(color: Color.clear, location: 0.72),
                                     ],
                                     startPoint: .top,
                                     endPoint: .bottom
@@ -731,11 +853,15 @@ private struct RecordingHUDView: View {
                             )
                             .allowsHitTesting(false)
                     }
+                    .overlay {
+                        ambientAuroraOverlay(cornerRadius: cornerRadius, phase: phase, activity: activity)
+                    }
 
                 displayTextContent(
                     display: display, waiting: waiting, stable: stable,
                     primary: primary, secondary: secondary,
-                    phase: phase, showStatusChrome: showStatusChrome
+                    phase: phase, showStatusChrome: showStatusChrome,
+                    activity: activity
                 )
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -752,12 +878,33 @@ private struct RecordingHUDView: View {
         }
     }
 
-    private func statusHeader(text: String, phase: AppState.Phase, time: TimeInterval) -> some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(statusDotColor(phase: phase))
-                .frame(width: 7, height: 7)
-                .opacity(statusDotOpacity(phase: phase, time: time))
+    private func statusHeader(text: String, phase: AppState.Phase, time: TimeInterval, activity: CGFloat) -> some View {
+        let dotColor = statusDotColor(phase: phase)
+        let isActivePulse: Bool = {
+            switch phase {
+            case .recording, .finalizing, .transcribing, .structuring, .translating, .optimizing, .routing:
+                return true
+            default:
+                return false
+            }
+        }()
+        let ringCycle = reduceMotion ? 0 : (time * 0.95).truncatingRemainder(dividingBy: 1.0)
+        let ringScale = 1.0 + ringCycle * (1.2 + Double(activity) * 0.35)
+        let ringOpacity = isActivePulse && !reduceMotion ? (1.0 - ringCycle) * 0.55 : 0.0
+
+        return HStack(spacing: 8) {
+            ZStack {
+                Circle()
+                    .stroke(dotColor.opacity(ringOpacity), lineWidth: 1.5)
+                    .frame(width: 7, height: 7)
+                    .scaleEffect(ringScale)
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 7, height: 7)
+                    .opacity(statusDotOpacity(phase: phase, time: time))
+                    .shadow(color: dotColor.opacity(0.6), radius: isActivePulse ? 4 : 0)
+            }
+            .frame(width: 10, height: 10)
 
             Text(text)
                 .font(.system(size: 13, weight: .semibold, design: .rounded))
@@ -808,22 +955,24 @@ private struct RecordingHUDView: View {
     private func statusDotColor(phase: AppState.Phase) -> Color {
         switch phase {
         case .recording:
-            return Color.red.opacity(0.95)
+            return Color(red: 1.0, green: 0.36, blue: 0.36)
         case .failed:
             return Color.orange.opacity(0.95)
         case .success:
-            return Color.green.opacity(0.9)
+            return Color(red: 0.25, green: 0.88, blue: 0.62)
+        case .finalizing, .transcribing, .structuring, .translating, .optimizing, .routing:
+            return Color(red: 0.28, green: 0.82, blue: 0.96)
         default:
-            return Color.white.opacity(0.55)
+            return Color.white.opacity(0.6)
         }
     }
 
     private func statusDotOpacity(phase: AppState.Phase, time: TimeInterval) -> Double {
         switch phase {
         case .recording:
-            return reduceMotion ? 1 : (0.45 + 0.55 * ((sin(time * 3.2) + 1) / 2))
-        case .finalizing, .transcribing, .structuring, .translating, .optimizing:
-            return reduceMotion ? 0.85 : (0.4 + 0.6 * ((sin(time * 4.0) + 1) / 2))
+            return reduceMotion ? 1 : (0.60 + 0.40 * ((sin(time * 3.2) + 1) / 2))
+        case .finalizing, .transcribing, .structuring, .translating, .optimizing, .routing:
+            return reduceMotion ? 0.9 : (0.52 + 0.48 * ((sin(time * 4.0) + 1) / 2))
         default:
             return 1
         }
@@ -901,7 +1050,7 @@ private struct RecordingHUDView: View {
 
     /// Live caption fills the display panel; longer text scrolls (newest stays in view).
     /// Sentence-ending punctuation inserts a visual line break so each sentence starts on a new line.
-    private func subtitleText(partial: String, stable: String) -> some View {
+    private func subtitleText(partial: String, stable: String, phase: AppState.Phase) -> some View {
         let formattedPartial = SemanticFormatter.insertSentenceLineBreaks(partial)
         let formattedStable = SemanticFormatter.insertSentenceLineBreaks(stable)
 
@@ -915,18 +1064,35 @@ private struct RecordingHUDView: View {
             unstableVisible = ""
         }
 
+        let showsLiveCursor = phase == .recording || phase == .finalizing || phase == .transcribing
+
         return ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: true) {
-                (Text(stableVisible)
-                    .foregroundColor(Color.white.opacity(0.95))
-                + Text(unstableVisible)
-                    .foregroundColor(Color.white.opacity(0.55)))
-                    .font(.system(size: captionFontSize, weight: .semibold, design: .rounded))
-                    .lineSpacing(4)
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .id("caption-bottom")
+                Group {
+                    if showsLiveCursor {
+                        TimelineView(.animation(minimumInterval: reduceMotion ? 1 : 1.0 / 12.0, paused: reduceMotion)) { timeline in
+                            let time = reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate
+                            let cursorOpacity = reduceMotion ? 0.75 : (0.28 + 0.68 * ((sin(time * 5.2) + 1) / 2))
+                            (Text(stableVisible)
+                                .foregroundColor(Color.white.opacity(0.96))
+                            + Text(unstableVisible)
+                                .foregroundColor(Color.white.opacity(0.78))
+                            + Text(" ▍")
+                                .foregroundColor(Color(red: 0.35, green: 0.88, blue: 0.86).opacity(cursorOpacity)))
+                        }
+                    } else {
+                        (Text(stableVisible)
+                            .foregroundColor(Color.white.opacity(0.96))
+                        + Text(unstableVisible)
+                            .foregroundColor(Color.white.opacity(0.78)))
+                    }
+                }
+                .font(.system(size: captionFontSize, weight: .semibold, design: .rounded))
+                .lineSpacing(4)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .id("caption-bottom")
             }
             .scrollContentBackground(.hidden)
             .scrollBounceBehavior(.basedOnSize)
@@ -969,13 +1135,13 @@ private struct RecordingHUDView: View {
                     bands: bands
                 )
                 Capsule(style: .continuous)
-                    .fill(barFill(phase: phase, activity: activity))
+                    .fill(barGradient(phase: phase, activity: activity))
                     .frame(width: barWidth, height: height)
                     .opacity(barOpacity(phase: phase, activity: activity))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.horizontal, 28)
+        .padding(.horizontal, 26)
         .padding(.vertical, pillBarInset)
         .frame(width: pillWidth, height: pillHeight)
     }
@@ -994,12 +1160,26 @@ private struct RecordingHUDView: View {
             waveformBars(phase: phase, activity: activity, bands: bands, time: time)
                 .background(
                     Capsule(style: .continuous)
-                        .fill(Color.black.opacity(0.92))
+                        .fill(Color(red: 0.07, green: 0.09, blue: 0.13).opacity(0.84))
                         .overlay(
                             Capsule(style: .continuous)
-                                .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                                .strokeBorder(
+                                    LinearGradient(
+                                        colors: [
+                                            Color.white.opacity(0.24),
+                                            Color(red: 0.18, green: 0.83, blue: 0.75).opacity(0.14 + Double(activity) * 0.28),
+                                        ],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    ),
+                                    lineWidth: 1
+                                )
                         )
-                        .shadow(color: Color.black.opacity(0.18), radius: 12, y: 4)
+                        .shadow(
+                            color: Color(red: 0.18, green: 0.82, blue: 0.76).opacity(0.08 + Double(activity) * 0.24),
+                            radius: 14 + activity * 8,
+                            y: 4
+                        )
                 )
                 .clipShape(Capsule(style: .continuous))
         }
@@ -1044,14 +1224,14 @@ private struct RecordingHUDView: View {
             let driven = activity * 0.78 + band * 0.5
             let wobble = (0.06 + activity * 0.16) * wave + traveling * 0.05 * activity
             let amount = min(1, max(0, driven * (0.35 + shape * 0.9) + wobble * shape))
-            // Near silence → gray dots; voice → mountain waveform.
+            // Near silence → airy breathing ripple; voice → mountain waveform.
             if activity < 0.08 && band < 0.06 {
-                let nudge = CGFloat(sin(time * 3.2 + Double(index) * 0.7)) * 0.5
-                return clamped(base + max(0, nudge))
+                let ripple = CGFloat((sin(time * 3.6 + Double(index) * 0.65) + 1) / 2)
+                return clamped(base + (2.0 + 4.5 * shape) * ripple)
             }
             return clamped(base + (maxStretch - base) * amount)
 
-        case .finalizing, .transcribing, .structuring, .translating, .optimizing:
+        case .finalizing, .transcribing, .structuring, .translating, .optimizing, .routing:
             let pulse = CGFloat((sin(time * 5.2 - Double(index) * 0.7) + 1) / 2)
             let shape = waveformEnvelope(index: index)
             return clamped(base + (maxStretch - base) * (0.08 + pulse * 0.28 * (0.45 + shape * 0.55)))
@@ -1061,15 +1241,29 @@ private struct RecordingHUDView: View {
         }
     }
 
-    private func barFill(phase: AppState.Phase, activity: CGFloat) -> Color {
+    private func barGradient(phase: AppState.Phase, activity: CGFloat) -> LinearGradient {
         switch phase {
         case .recording:
-            let brightness = 0.55 + Double(activity) * 0.45
-            return Color.white.opacity(brightness)
-        case .finalizing, .transcribing, .structuring, .translating, .optimizing:
-            return Color.white.opacity(0.7)
+            let top = Color.white.opacity(0.72 + Double(activity) * 0.28)
+            let bottom = activity > 0.12
+                ? Color(red: 0.56, green: 0.96, blue: 0.92).opacity(0.78 + Double(activity) * 0.22)
+                : Color.white.opacity(0.58 + Double(activity) * 0.24)
+            return LinearGradient(colors: [top, bottom], startPoint: .top, endPoint: .bottom)
+        case .finalizing, .transcribing, .structuring, .translating, .optimizing, .routing:
+            return LinearGradient(
+                colors: [
+                    Color.white.opacity(0.92),
+                    Color(red: 0.55, green: 0.78, blue: 1.0).opacity(0.88),
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
         default:
-            return Color.white.opacity(0.5)
+            return LinearGradient(
+                colors: [Color.white.opacity(0.6), Color.white.opacity(0.6)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
         }
     }
 

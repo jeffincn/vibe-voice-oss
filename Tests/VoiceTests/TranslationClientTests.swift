@@ -122,4 +122,35 @@ final class TranslationClientTests: XCTestCase {
         let kwargs = payload["chat_template_kwargs"] as? [String: Any]
         XCTAssertEqual(kwargs?["enable_thinking"] as? Bool, false)
     }
+
+    func testShouldRetryWithHigherMaxTokensDetectsReasoningExhaustion() {
+        XCTAssertTrue(
+            TranslationClient.shouldRetryWithHigherMaxTokens(
+                cleanedContent: "",
+                reasoningContent: "Let me translate carefully...",
+                finishReason: "stop"
+            )
+        )
+        XCTAssertTrue(
+            TranslationClient.shouldRetryWithHigherMaxTokens(
+                cleanedContent: "",
+                reasoningContent: nil,
+                finishReason: "length"
+            )
+        )
+        XCTAssertFalse(
+            TranslationClient.shouldRetryWithHigherMaxTokens(
+                cleanedContent: "",
+                reasoningContent: "   \n ",
+                finishReason: "stop"
+            )
+        )
+        XCTAssertFalse(
+            TranslationClient.shouldRetryWithHigherMaxTokens(
+                cleanedContent: "こんにちは",
+                reasoningContent: "Thought",
+                finishReason: "length"
+            )
+        )
+    }
 }

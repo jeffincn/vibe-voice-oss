@@ -36,4 +36,24 @@ final class HUDStatusTests: XCTestCase {
         XCTAssertEqual(PromptTargetKind.codingClaude.label, "Claude Code")
         XCTAssertEqual(PromptTargetKind.codingGrok.label, "Grok")
     }
+
+    func testHUDLayoutMetricsExpandsSmoothlyWithContent() {
+        XCTAssertEqual(
+            HUDLayoutMetrics.bubbleSize(for: ""),
+            CGSize(width: 400, height: 84)
+        )
+        XCTAssertEqual(
+            HUDLayoutMetrics.bubbleSize(for: "   \n  "),
+            CGSize(width: 400, height: 84)
+        )
+
+        let short = HUDLayoutMetrics.bubbleSize(for: "こんにちは")
+        XCTAssertEqual(short.width, 488)
+        XCTAssertLessThan(short.height, 140)
+
+        let longText = Array(repeating: "これはとても長いリアルタイム字幕のテスト文です。", count: 12).joined(separator: "\n")
+        let expanded = HUDLayoutMetrics.bubbleSize(for: longText)
+        XCTAssertEqual(expanded.width, 488)
+        XCTAssertEqual(expanded.height, 241)
+    }
 }

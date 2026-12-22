@@ -339,6 +339,54 @@ final class AppState: ObservableObject {
         }
     }
 
+    @MainActor
+    private func tryDeliverViaActiveInputMethod(_ text: String, targetPID: pid_t?) async -> Bool {
+        guard !text.isEmpty, !IsSecureEventInputEnabled() else { return false }
+        guard !NSRunningApplication.runningApplications(
+            withBundleIdentifier: "app.vibevoice.oss.inputmethod.pinyin"
+        ).isEmpty else {
+            return false
+        }
+
+        let targetApp = targetPID.flatMap { NSRunningApplication(processIdentifier: $0) }
+        if let targetApp, !targetApp.isActive {
+            targetApp.activate()
+            var waited = 0
+            while !targetApp.isActive && waited < 350 {
+                try? await Task.sleep(for: .milliseconds(25))
+                waited += 25
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+
+        guard let active = inputMethodBridge.loadActiveSession() else { return false }
+        if let activeBundleID = active.clientBundleID,
+           let targetBundleID = targetApp?.bundleIdentifier,
+           activeBundleID != targetBundleID {
+            return false
+        }
+
+        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+              let idRef = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else {
+            return false
+        }
+        let sourceID = Unmanaged<CFString>.fromOpaque(idRef).takeUnretainedValue() as String
+        guard sourceID.hasPrefix("app.vibevoice.oss.inputmethod.pinyin") else { return false }
+
+        let delivery = inputMethodBridge.deliver(text: text, to: active.sessionID)
+        var elapsed = 0
+        while elapsed < 800 {
+            try? await Task.sleep(for: .milliseconds(20))
+            elapsed += 20
+            if let state = inputMethodBridge.load(), state.requestID == delivery.requestID {
+                if state.status == .consumed { return true }
+                if state.status == .failed { return false }
+            }
+        }
+        inputMethodBridge.cancelPendingDelivery(requestID: delivery.requestID)
+        return false
+    }
+
     private func capturePasteTarget() {
         rememberExternalApp()
         inputTargetPID = lastExternalApp?.isTerminated == false ? lastExternalApp?.processIdentifier : nil
@@ -1205,6 +1253,10 @@ final class AppState: ObservableObject {
                         pendingLearning = (requestID, transcript, output)
                     }
                     inputMethodRequestID = nil
+                } else if await tryDeliverViaActiveInputMethod(output, targetPID: inputTargetPID) {
+                    if !IsSecureEventInputEnabled(), snapshot.generation == processingGeneration {
+                        PersonalVocabulary.shared.hear(transcript, delivered: output)
+                    }
                 } else {
                     _ = try await PasteService.insert(output, into: inputTargetPID)
                     if !IsSecureEventInputEnabled(), snapshot.generation == processingGeneration {
@@ -1651,7 +1703,9 @@ final class AppState: ObservableObject {
                 NSPasteboard.general.setString(output, forType: .string)
                 do {
                     stageTiming.enter(.paste)
-                    _ = try await PasteService.insert(output, into: inputTargetPID)
+                    if !(await tryDeliverViaActiveInputMethod(output, targetPID: inputTargetPID)) {
+                        _ = try await PasteService.insert(output, into: inputTargetPID)
+                    }
                     stageTiming.finishSession(outcome: .success)
                     phase = .success(output)
                     NSSound(named: "Pop")?.play()
