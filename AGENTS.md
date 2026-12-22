@@ -19,7 +19,12 @@ Vibe Voice OSS is a SwiftPM-based macOS menu-bar app (Apple Silicon, macOS 15+).
 | Artifact | Path |
 |----------|------|
 | SwiftPM manifest | `Package.swift` |
-| App metadata | `Resources/Info.plist` |
+| Voice app sources | `Sources/Voice/` |
+| IMK pinyin sources | `Sources/InputMethod/` |
+| Shared bridge | `Sources/Shared/` |
+| Pinyin engine | `Sources/Pinyin/` |
+| App metadata | `Resources/Voice/Info.plist` |
+| IMK resources | `Resources/InputMethod/` |
 | Build & package script | `scripts/build-app.sh` |
 | Staging output | `dist/Vibe Voice OSS.app` |
 | System install | `/Applications/Vibe Voice OSS.app` |
@@ -47,7 +52,7 @@ swift build
 
 ### R2 — Increment `CFBundleVersion` on Every Change
 
-Before building, increment the integer value of `CFBundleVersion` in `Resources/Info.plist` by 1. This lets the user confirm whether a new build contains the latest changes. Do NOT modify `CFBundleShortVersionString` unless explicitly asked.
+Before building, increment the integer value of `CFBundleVersion` in `Resources/Voice/Info.plist` by 1. This lets the user confirm whether a new build contains the latest changes. Do NOT modify `CFBundleShortVersionString` unless explicitly asked.
 
 ### R3 — Automatic Signing Identity Detection
 
@@ -76,10 +81,11 @@ if [[ -z "$IDENTITY" ]]; then
 fi
 
 # Step 3: ad-hoc fallback
+# SIGN_ARGS carries --force --timestamp=none plus the hardened-runtime flags.
 if [[ -n "$IDENTITY" ]]; then
-    codesign --force --deep --sign "$IDENTITY" --timestamp=none "$APP"
+ codesign "${SIGN_ARGS[@]}" --sign "$IDENTITY" "$APP"
 else
-    codesign --force --deep --sign - "$APP"
+ codesign "${SIGN_ARGS[@]}" --sign - "$APP"
 fi
 ```
 
@@ -87,6 +93,20 @@ Agents MUST NOT:
 - Skip signing or remove signing steps.
 - Hard-code a specific identity string (except the local cert name as a search target).
 - Add `--no-strict` or disable verification.
+- Reintroduce `--deep` when *signing*. It is deprecated for signing and the bundle has no nested Mach-O code. `--deep` remains correct for `codesign --verify`.
+
+### R3a — Hardened Runtime
+
+The app is signed with `--options runtime` and `Resources/Voice/VibeVoiceOSS.entitlements`. This blocks code injection and process-memory reads that would expose decrypted API keys, and is a prerequisite for notarization.
+
+The hardened runtime denies the microphone and Apple Events unless the entitlements ask for them, so the file must keep:
+
+| Entitlement | Needed by |
+|-------------|-----------|
+| `com.apple.security.device.audio-input` | `AVAudioEngine` capture |
+| `com.apple.security.automation.apple-events` | `PasteService` NSAppleScript fallback |
+
+Keep the list minimal — each entry weakens the protection. `VIBE_VOICE_SKIP_HARDENED_RUNTIME=1` disables it, and exists only to bisect a launch failure back to this step; it must not be the default.
 
 ### R4 — Post-Sign Verification
 
@@ -145,6 +165,7 @@ When a persistent identity is used (tiers 1–3), this warning is unnecessary.
 - **Sandbox restrictions.** When running `swift build` inside a sandboxed AI agent, request `all` permissions to allow package resolution and compilation.
 - **Bundle ID.** Always `app.vibevoice.oss.macos`. Do not change without explicit user request.
 - **Executable name.** Always `VibeVoiceOSS` (must match `Package.swift` executable target).
+- **No `cursor/` or `codex/` branch prefixes.** See R12.
 
 ---
 
@@ -153,7 +174,7 @@ When a persistent identity is used (tiers 1–3), this warning is unnecessary.
 ```
 Agent modifies source code
   │
-  ├─ Increment CFBundleVersion in Resources/Info.plist
+  ├─ Increment CFBundleVersion in Resources/Voice/Info.plist
   │
   ├─ Run: zsh scripts/build-app.sh
   │    │
@@ -273,6 +294,63 @@ Qwen3-ASR uses MLX for inference, which requires `default.metallib` in the app b
 
 ---
 
+## R11 — Silero VAD Preparation (Voice Pipeline)
+
+Voice Pipeline requires Silero VAD under `~/Documents/VibeVoiceOSS/Models/SileroVAD/`.
+
+```zsh
+zsh scripts/prepare-silero-vad.sh
+```
+
+| Artifact | Purpose |
+|----------|---------|
+| `silero_vad.jit` | Upstream TorchScript model, pinned to a commit and checksum-verified |
+| `silero_vad.mlpackage` | CoreML model the app loads (compiled to `.mlmodelc` on first launch) |
+| `USE_ENERGY_VAD` | Written when conversion is unavailable; the app falls back to the energy backend |
+
+Conversion runs through `scripts/convert-silero-vad.py`, which needs `torch` and `coremltools>=8`:
+
+```zsh
+pip install torch 'coremltools>=8'
+```
+
+The CoreML model must expose exactly the interface `VADService` feeds — inputs `audio [1,1,576]`, `h [1,1,128]`, `c [1,1,128]`; outputs `probability`, `h_out`, `c_out`. The script asserts this and checks numerical parity against the upstream module before saving, so agents MUST NOT relax those checks: a model that converts but does not match is silently useless, which is how the previous script failed.
+
+Without these files, enabling Voice Pipeline falls back to the energy backend, which Settings now warns about.
+
+---
+
+## R12 — Git Branch Naming
+
+Agents MUST NOT create, push, or open pull requests from branches whose names start with `cursor/` or `codex/` (case-insensitive). Those prefixes split reviewable work across throwaway agent branches that cannot be tested as one development line.
+
+Work on the active development branch instead:
+
+| Track | Branch |
+|-------|--------|
+| macOS 0.8.0 / professional roles | `feat/professional-roles` |
+| iOS 0.7.0 | `ios/0.7.0` |
+
+Allowed prefixes when a separate branch is truly required: `feat/`, `fix/`, `chore/`, `docs/`, `test/`, `ci/`, `refactor/`, `ios/`. Branch names stay lowercase kebab-case.
+
+If a cloud agent or other tool defaults to `cursor/` or `codex/` names, override that default and use one of the prefixes above — or commit directly on the active development branch when the change belongs there.
+
+---
+
+## R13 — Agent Reply Style
+
+Agents MUST default to conversational replies, matching the "内容整理" intensity the app itself uses:
+
+- Reorganize by meaning into short paragraphs or a light list; drop redundant subjects, filler words, and repeated phrasing.
+- Keep it natural. Do not force every answer into enumerated items.
+- Do not auto-switch into "command mode" / "task-solving mode" — no unsolicited project plans, calendars, milestones, or owner/priority tables.
+
+Switch to strict itemization and hierarchy only when the user explicitly asks for it ("总结", "列出方案", "结构化", or an equivalent request), or when the rules being explained are genuinely complex enough that prose would be harder to read.
+
+This mirrors the `StructureIntensity` contract in `Sources/Voice/LLM/SemanticFormatter.swift`; keep the two in sync when either changes.
+
+---
+
 ## Acceptance Criteria
 
 - [ ] Every code change is followed by a successful `zsh scripts/build-app.sh`.
@@ -284,3 +362,5 @@ Qwen3-ASR uses MLX for inference, which requires `default.metallib` in the app b
 - [ ] MLX `default.metallib` is present inside the app bundle when MLX dependencies exist.
 - [ ] The build script is invoked with `zsh`, never `bash`.
 - [ ] Agent presents a structured Yes / No / Other confirmation to the user before ending each task.
+- [ ] No branch or PR uses a `cursor/` or `codex/` prefix (R12).
+- [ ] Replies stay conversational by default; strict itemization only on explicit request (R13).

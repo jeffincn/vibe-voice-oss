@@ -1,8 +1,45 @@
 # Changelog
 
+## Linghan / 灵翰 0.9.0
+
+Dictation build 118 · Pinyin build 61 · macOS 15+ on Apple Silicon
+
+- The app and input source now display **Linghan** in English and **灵翰** in Simplified Chinese. A 22 × 16 pt template badge follows the system tint. The candidate panel and 中/英 indicator have transparent corners and use macOS colors.
+- Pinyin deploys its own Rime schemas and includes the 灵翰 entry. Local Core ML ranks word and sentence candidates, with a bundled model fallback and a working non-model path.
+- Pinyin choices and delivered dictation now teach one local vocabulary. Short codes, common typos and adjacent words can recover learned terms. Document context on both sides of the caret helps distinguish competing spellings. Turn off or clear shared learning in General settings.
+- Dictation results go back to the initiating input session. Consumed text is cleared from the bridge. Composition diagnostics are off by default.
+- Separate dictation ZIP and Pinyin installer with SHA-256 checksums. The Homebrew cask installs dictation only; see [installation and upgrade instructions](README.md#install).
+
+## Vibe Voice OSS 0.8.0
+
+### Build 104
+
+- **Automatic paste:** Claude Desktop (including Code), Codex, Ghostty, Terminal, iTerm2 and other detected Electron editors use ⌘V instead of direct text replacement. The app checks that the target is active before sending ⌘V.
+- **Permissions:** The voice app now appears as **Vibe Voice OSS** in System Settings, distinct from the **Vibe Type** input method. If automatic insertion is unavailable, the menu links to Accessibility settings and the transcript remains available to paste manually.
+- **Japanese output:** The configured translation model can produce Japanese without a version number in its name. The previous 5.6 minimum no longer blocks connection checks or translation.
+- **Bluetooth recording:** Recording recovers when a Bluetooth audio change interrupts microphone input. Live captions retain buffered audio while the connection is being established.
+- **Vibe Type (build 49):** Keep the candidate bar and language indicator above floating editor windows.
+- **Tests:** Store test data in a temporary directory so timing tests cannot clear the installed app’s history.
+
+**Upgrade note:** If you changed signing certificates and automatic paste stopped working, remove the previous entry in System Settings → Privacy & Security → Accessibility. Add `/Applications/Vibe Voice OSS.app`, enable it, then quit and reopen the app.
+
+### Professional role context
+
+- Add a dedicated **Roles** panel with editable professional background, terminology, and expression rules.
+- Ship two editable presets: **程式工程师** for technical dictation and **外贸人员** for customer conversations, quotations, and commercial negotiation.
+- Select up to three candidate roles. With multiple candidates, the configured LLM first selects the best fit and locks it until the user changes or clears it.
+- Role context is applied to cleanup, translation, Prompt compilation, and Smart Route. Explicit user System Prompts remain higher priority.
+- The result banner can switch the locked role and reprocess the saved raw ASR transcript.
+
+## Vibe Voice OSS 0.7.0
+
+Baseline for a fresh Voice Pipeline iteration on `feat/voice-pipeline` (merged with main 0.6.0). Build numbering restarts at 1.
+
 ## Vibe Voice OSS 0.6.0
 
 Vibe Voice OSS 0.6.0 focuses on everyday usability: bilingual UI, safer mid-pipeline copy, and making Settings reachable from Command-Tab even though the app remains a menu-bar agent.
+
+Experimental **Voice Pipeline** (optional, integrated ASR only): continuous listen → Apple Voice Processing → Silero VAD segmentation → local ASR raw transcript. Toggle in Settings; existing push-to-talk path unchanged. No LLM rewrite or paste in this path.
 
 ## Highlights
 

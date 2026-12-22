@@ -1,0 +1,5 @@
+/* The input source list shows the raw identifier unless the bundle localizes it under that identifier. */
+"CFBundleName" = "Linghan";
+"CFBundleDisplayName" = "Linghan";
+"app.vibevoice.oss.inputmethod.pinyin" = "Linghan";
+"app.vibevoice.oss.inputmethod.pinyin.Hans" = "Linghan";

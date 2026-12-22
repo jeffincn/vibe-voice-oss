@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>灵翰 · 墨青印</title>
+  <defs>
+    <linearGradient id="ink" x1="0" y1="0" x2=".72" y2="1">
+      <stop stop-color="#158885"/>
+      <stop offset=".54" stop-color="#09505B"/>
+      <stop offset="1" stop-color="#062639"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#A0F5DF"/>
+      <stop offset="1" stop-color="#123B4D"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2=".26" y2="1">
+      <stop stop-color="#FFFDF4"/>
+      <stop offset="1" stop-color="#D9F6EF"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#ink)" stroke="url(#edge)" stroke-width="5"
+    d="M356 101H668C851 101 923 173 923 356V668C923 851 851 923 668 923H356C173 923 101 851 101 668V356C101 173 173 101 356 101Z"/>
+  <!-- Stepped seal above, two short brush marks and one flowing stroke below. -->
+  <path fill="url(#paper)" d="M270 243H712Q755 243 755 285V491H268Q268 438 320 438H685V393H316Q316 341 368 341H685V296H270Z"/>
+  <path fill="url(#paper)" d="M479 534H548C554 657 673 699 813 740C775 791 737 801 681 779Q570 734 512 647C455 738 344 784 213 794Q211 776 239 764C370 710 474 653 479 534Z"/>
+  <path fill="#87E8CA" d="M262 533Q352 540 406 612L359 657Q286 604 262 533ZM622 628Q674 549 768 529Q747 606 661 663Z"/>
+</svg>

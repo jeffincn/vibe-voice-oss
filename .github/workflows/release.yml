@@ -1,0 +1,142 @@
+name: Release
+
+# Push a tag like v0.9.0 to build, package, and publish a GitHub Release,
+# then open a pull request refreshing the Homebrew cask (Casks/vibe-voice-oss.rb).
+on:
+  push:
+    tags:
+      - "v*"
+
+# Grant nothing by default; every job asks for exactly what it needs.
+permissions: {}
+
+jobs:
+  build-release:
+    runs-on: macos-15
+    permissions:
+      contents: write # publish the GitHub Release
+    outputs:
+      published: ${{ steps.publish.outputs.url }}
+      zip_sha256: ${{ steps.package.outputs.zip_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare Swift 6.2 and librime
+        run: |
+          for xcode in /Applications/Xcode_26.1.1.app /Applications/Xcode_26.1.app; do
+            if [[ -d "$xcode" ]]; then
+              sudo xcode-select -s "$xcode/Contents/Developer"
+              break
+            fi
+          done
+          swift --version
+          brew install librime
+
+      # Xcode 26+ ships the Metal compiler as a separate component; older
+      # Xcode bundles it, in which case this is a no-op.
+      - name: Install Metal Toolchain if needed
+        run: |
+          if ! xcrun -f metal >/dev/null 2>&1; then
+            sudo xcodebuild -downloadComponent MetalToolchain
+          fi
+
+      - name: Build app bundle
+        env:
+          VIBE_VOICE_SKIP_INSTALL: "1"
+        run: zsh scripts/build-app.sh
+
+      - name: Package zip
+        id: package
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ZIP="Linghan-${TAG}.zip"
+          ditto --norsrc "dist/Vibe Voice OSS.app" "$RUNNER_TEMP/Linghan.app"
+          codesign --verify --deep --strict "$RUNNER_TEMP/Linghan.app"
+          ditto -c -k --norsrc --keepParent "$RUNNER_TEMP/Linghan.app" "dist/$ZIP"
+          cp dist/VibeVoiceInputMethod.pkg "dist/Linghan-InputMethod-${TAG}.pkg"
+          SHA=$(shasum -a 256 "dist/$ZIP" | cut -d' ' -f1)
+          echo "$SHA  $ZIP" > "dist/$ZIP.sha256"
+          echo "zip_sha256=$SHA" >> "$GITHUB_OUTPUT"
+
+      # A release made from a signed, locally validated bundle may have
+      # created this tag. Never replace its assets with an ad-hoc CI build.
+      - name: Check for an existing release
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+          if grep -Fxq -- "$TAG" <<< "$releases"; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release
+        id: publish
+        if: steps.existing.outputs.found != 'true'
+        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
+        with:
+          files: |
+            dist/Linghan-*.zip
+            dist/Linghan-*.zip.sha256
+            dist/Linghan-InputMethod-*.pkg
+          generate_release_notes: true
+
+  update-cask:
+    needs: build-release
+    if: needs.build-release.outputs.published != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # push the cask branch
+      pull-requests: write # open the PR against main
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+
+      # The tag name and the upstream job's output both reach sed, so validate
+      # their shape before they can rewrite the cask into something else.
+      - name: Update cask version and sha256
+        id: cask
+        env:
+          TAG: ${{ github.ref_name }}
+          ZIP_SHA256: ${{ needs.build-release.outputs.zip_sha256 }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::unexpected version from tag '$TAG'"
+            exit 1
+          fi
+          if [[ ! "$ZIP_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::refusing to write a malformed sha256"
+            exit 1
+          fi
+          sed -i "s/^  version \".*\"$/  version \"$VERSION\"/" Casks/vibe-voice-oss.rb
+          sed -i "s/^  sha256 \".*\"$/  sha256 \"$ZIP_SHA256\"/" Casks/vibe-voice-oss.rb
+          grep -q "  version \"$VERSION\"" Casks/vibe-voice-oss.rb
+          grep -q "  sha256 \"$ZIP_SHA256\"" Casks/vibe-voice-oss.rb
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      # A release build pushing straight to main bypasses branch protection and
+      # every review rule, so the cask bump goes through a pull request instead.
+      - name: Open cask update pull request
+        uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8.1.1
+        with:
+          base: main
+          branch: chore/cask-v${{ steps.cask.outputs.version }}
+          delete-branch: true
+          title: "chore: update Homebrew cask to v${{ steps.cask.outputs.version }}"
+          commit-message: "chore: update Homebrew cask to v${{ steps.cask.outputs.version }}"
+          body: |
+            Opened by the release workflow for `${{ github.ref_name }}`.
+
+            Confirm the `sha256` matches the digest published alongside the
+            release asset before merging.
+
+            Requires "Allow GitHub Actions to create and approve pull requests"
+            under Settings → Actions → General.

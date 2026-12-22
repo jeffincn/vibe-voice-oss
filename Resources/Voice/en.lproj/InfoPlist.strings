@@ -1,0 +1,5 @@
+"CFBundleName" = "Linghan";
+"CFBundleDisplayName" = "Linghan";
+"NSMicrophoneUsageDescription" = "Linghan uses the microphone to transcribe speech on your Mac or through the service you configure.";
+"NSDocumentsFolderUsageDescription" = "Linghan stores local speech recognition and voice activity models in Documents.";
+"NSAppleEventsUsageDescription" = "Linghan can paste a transcript into the active app when direct insertion is unavailable.";

@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare Swift 6.2 and librime
+        run: |
+          for xcode in /Applications/Xcode_26.1.1.app /Applications/Xcode_26.1.app; do
+            if [[ -d "$xcode" ]]; then
+              sudo xcode-select -s "$xcode/Contents/Developer"
+              break
+            fi
+          done
+          swift --version
+          brew install librime
+
+      # MLX and WhisperKit dominate a cold build; keep the resolved checkouts
+      # and object files around so a PR run is minutes rather than tens of them.
+      - name: Cache SwiftPM build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build
+          key: swiftpm-26.1-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
+          restore-keys: |
+            swiftpm-26.1-${{ runner.os }}-
+
+      - name: Build
+        run: swift build --disable-automatic-resolution --build-tests
+
+      - name: Test
+        env:
+          VIBE_VOICE_RUN_RIME_SMOKE: "1"
+        run: swift test --skip-build --no-parallel

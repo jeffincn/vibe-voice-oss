@@ -1,0 +1,12 @@
+# Helper schema used by librime to compile vibe_emoji.table.bin.
+# See vibe_phrases_compile.schema.yaml for rationale.
+schema:
+  schema_id: vibe_emoji_compile
+  name: emoji compile helper
+  version: "0.1"
+engine:
+  translators:
+    - table_translator
+translator:
+  dictionary: vibe_emoji
+  enable_sentence: false

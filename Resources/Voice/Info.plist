@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Linghan</string>
+	<key>CFBundleExecutable</key>
+	<string>VibeVoiceOSS</string>
+	<key>CFBundleIconFile</key>
+	<string>VibeVoiceOSS</string>
+	<key>CFBundleIdentifier</key>
+	<string>app.vibevoice.oss.macos</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Linghan</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.9.0</string>
+	<key>CFBundleVersion</key>
+	<string>118</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>灵翰需要控制其他应用的权限，以便在无法直接写入输入框时，通过模拟粘贴把识别结果送入当前应用。</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>灵翰会在「文稿」文件夹下存放本地语音识别模型与 VAD 模型。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>灵翰使用麦克风录音，在本机识别或通过你配置的转写服务识别。</string>
+</dict>
+</plist>
