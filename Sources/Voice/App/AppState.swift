@@ -3,6 +3,8 @@ import Combine
 import Foundation
 import ServiceManagement
 import VibeVoiceShared
+import Carbon
+import VibeVoicePinyin
 
 @MainActor
 final class AppState: ObservableObject {
@@ -294,10 +296,22 @@ final class AppState: ObservableObject {
         inputTargetPID = lastExternalApp?.isTerminated == false ? lastExternalApp?.processIdentifier : nil
     }
 
+    // Wait for IMK to acknowledge the same delivery. The original ASR text
+    // never needs to be added to the on-disk bridge file.
+    private var pendingLearning: (id: UUID, heard: String, output: String)?
+
     private func monitorInputMethodBridge() async {
         while !Task.isCancelled {
             _ = inputMethodBridge.recoverInterruptedWork()
             if let state = inputMethodBridge.load() {
+                if let pending = pendingLearning,
+                   pending.id != state.requestID || state.status != .ready || state.isExpired() {
+                    pendingLearning = nil
+                    if pending.id == state.requestID, state.status == .consumed,
+                       !state.isExpired(), !IsSecureEventInputEnabled() {
+                        PersonalVocabulary.shared.hear(pending.heard, delivered: pending.output)
+                    }
+                }
                 switch state.status {
                 case .requested where phase == .idle:
                     inputMethodRequestID = state.requestID
@@ -1047,9 +1061,15 @@ final class AppState: ObservableObject {
                 if let requestID = snapshot.inputMethodRequestID,
                    let state = inputMethodBridge.load(), state.requestID == requestID {
                     _ = inputMethodBridge.update(.ready, from: state, text: output)
+                    if !IsSecureEventInputEnabled(), PersonalVocabulary.shared.enabled {
+                        pendingLearning = (requestID, transcript, output)
+                    }
                     inputMethodRequestID = nil
                 } else {
                     _ = try await PasteService.insert(output, into: inputTargetPID)
+                    if !IsSecureEventInputEnabled(), snapshot.generation == processingGeneration {
+                        PersonalVocabulary.shared.hear(transcript, delivered: output)
+                    }
                 }
                 stageTiming.finishSession(outcome: .success)
                 phase = .success(output)

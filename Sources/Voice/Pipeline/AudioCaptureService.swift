@@ -213,7 +213,7 @@ final class AudioCaptureService: @unchecked Sendable {
         guard let device = sessionInputDevice else { return }
         _ = AudioInputDevices.setDefaultInputDevice(device.id)
         if let audioUnit = engine.inputNode.audioUnit {
-            try? AudioInputDevices.pinInputDevice(device, on: audioUnit)
+            _ = try? AudioInputDevices.pinInputDevice(device, on: audioUnit)
             boundDeviceID = device.id
         }
     }

@@ -56,7 +56,6 @@ private class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-@main
 struct VibeVoiceOSSApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var appState = AppState()
@@ -421,7 +420,7 @@ private struct MenuPanel: View {
                 }
                 .buttonStyle(MenuFooterButtonStyle())
 
-                Text("Vibe Voice OSS · \(AppVersion.fullLabel)")
+                Text("\(L10n.t(.voiceAppName)) · \(AppVersion.fullLabel)")
                     .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(AppChrome.sidebarIdle)
                     .padding(.horizontal, 10)

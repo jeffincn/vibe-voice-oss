@@ -1132,7 +1132,7 @@ private struct RecordingHUDView: View {
         } else if !primary.isEmpty {
             parts.append(primary)
         } else {
-            parts.append("Vibe Voice OSS")
+            parts.append(L10n.t(.voiceAppName))
         }
         if !partial.isEmpty {
             parts.append(partial)

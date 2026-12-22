@@ -59,6 +59,9 @@ private struct SettingsForm: View {
     @State private var pane: SettingsPane = .general
     @State private var inputDevices = AudioInputDevices.all()
     @State private var projectVocabularyMessage: String?
+    @State private var personalLearning = PersonalVocabulary.shared.enabled
+    @State private var confirmClear = false
+    @State private var clearMessage: String?
 
     var body: some View {
         let _ = settings.uiLanguageID
@@ -80,11 +83,11 @@ private struct SettingsForm: View {
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                Image(systemName: "waveform.circle.fill")
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(AppChrome.ink)
+                Image(nsImage: NSApplication.shared.applicationIconImage)
+                    .resizable()
+                    .frame(width: 36, height: 36)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Vibe Voice OSS")
+                    Text(L10n.t(.voiceAppName))
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(AppChrome.ink)
                     Text(AppVersion.fullLabel)
@@ -280,6 +283,22 @@ private struct SettingsForm: View {
             Toggle(L10n.t(.fuzzyPinyin), isOn: $settings.fuzzyPinyinEnabled)
                 .toggleStyle(.switch)
             caption(L10n.t(.fuzzyPinyinCaption))
+            Toggle(L10n.t(.personalLearning), isOn: $personalLearning)
+                .toggleStyle(.switch)
+                .onChange(of: personalLearning) { _, enabled in
+                    PersonalVocabulary.shared.enabled = enabled
+                }
+            caption(L10n.t(.personalLearningCaption))
+            Button(L10n.t(.clearPersonal)) { confirmClear = true }
+                .buttonStyle(.bordered)
+                .alert(L10n.t(.clearPersonal), isPresented: $confirmClear) {
+                    Button(L10n.t(.cancel), role: .cancel) {}
+                    Button(L10n.t(.clearPersonal), role: .destructive) {
+                        clearMessage = PersonalVocabulary.shared.clear()
+                            ? L10n.t(.clearedPersonal) : L10n.t(.failed)
+                    }
+                }
+            if let clearMessage { caption(clearMessage) }
             Button(L10n.t(.importProjectVocabulary)) {
                 importProjectVocabulary()
             }

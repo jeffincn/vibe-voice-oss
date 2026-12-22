@@ -212,7 +212,7 @@ enum KeychainStore {
         guard status == errSecItemNotFound else { return false }
         var add = baseQuery(account)
         add[kSecValueData as String] = data
-        add[kSecAttrLabel as String] = "Vibe Voice OSS"
+        add[kSecAttrLabel as String] = "Linghan"
         // Keep the secret unreadable while the machine is locked and out of iCloud.
         add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlocked
         add[kSecAttrSynchronizable as String] = false

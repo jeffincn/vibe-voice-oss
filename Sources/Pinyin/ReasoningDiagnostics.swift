@@ -12,9 +12,14 @@ enum ReasoningDiagnostics {
         return dir.appendingPathComponent("ime-reason.log")
     }()
 
-    static func log(_ message: String) {
-        let line = "\(ISO8601DateFormatter().string(from: Date()))  \(message)\n"
-        NSLog("[VibeReason] %@", message)
+    private static let enabled = ProcessInfo.processInfo.environment["LINGHAN_DEBUG_COMPOSITION"] == "1"
+    static func log(_ message: @autoclosure () -> String) {
+        // Compositions can contain private text. Do not write them to the
+        // system log or a user file unless explicitly debugging a local run.
+        guard enabled else { return }
+        let content = message()
+        let line = "\(ISO8601DateFormatter().string(from: Date()))  \(content)\n"
+        NSLog("[VibeReason] %@", content)
         lock.lock(); defer { lock.unlock() }
         if let data = line.data(using: .utf8) {
             if FileManager.default.fileExists(atPath: fileURL.path) {

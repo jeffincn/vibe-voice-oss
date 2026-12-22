@@ -49,7 +49,7 @@ if [[ -n "$console_user" && "$console_user" != "root" && "$console_user" != "log
     # signed input-method executable itself, then the logged-in user enables and
     # selects the mode. Calling these APIs from an unrelated helper returns
     # success but macOS does not enable the parent input method.
-    "$INPUT_METHOD_EXECUTABLE" --register-input-source
+    run_as_console_user "$INPUT_METHOD_EXECUTABLE" --register-input-source
     # An upgrade leaves the previous build running and serving the current
     # session. macOS relaunches the server on demand, so killing it is what
     # makes the new binary take effect without a logout.
@@ -72,5 +72,5 @@ else
     "$INPUT_METHOD_EXECUTABLE" --register-input-source
 fi
 
-echo "Installed VibeVoice Input Method at $INPUT_METHOD"
+echo "Installed Linghan at $INPUT_METHOD"
 exit 0

@@ -1,6 +1,6 @@
 name: Release
 
-# Push a tag like v0.8.0 to build, package, and publish a GitHub Release,
+# Push a tag like v0.9.0 to build, package, and publish a GitHub Release,
 # then open a pull request refreshing the Homebrew cask (Casks/vibe-voice-oss.rb).
 on:
   push:
@@ -16,14 +16,23 @@ jobs:
     permissions:
       contents: write # publish the GitHub Release
     outputs:
+      published: ${{ steps.publish.outputs.url }}
       zip_sha256: ${{ steps.package.outputs.zip_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Show Xcode version
-        run: xcodebuild -version
+      - name: Prepare Swift 6.2 and librime
+        run: |
+          for xcode in /Applications/Xcode_26.1.1.app /Applications/Xcode_26.1.app; do
+            if [[ -d "$xcode" ]]; then
+              sudo xcode-select -s "$xcode/Contents/Developer"
+              break
+            fi
+          done
+          swift --version
+          brew install librime
 
       # Xcode 26+ ships the Metal compiler as a separate component; older
       # Xcode bundles it, in which case this is a no-op.
@@ -44,22 +53,42 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          ZIP="VibeVoiceOSS-${TAG}.zip"
-          ditto -c -k --sequesterRsrc --keepParent "dist/Vibe Voice OSS.app" "dist/$ZIP"
+          ZIP="Linghan-${TAG}.zip"
+          ditto --norsrc "dist/Vibe Voice OSS.app" "$RUNNER_TEMP/Linghan.app"
+          codesign --verify --deep --strict "$RUNNER_TEMP/Linghan.app"
+          ditto -c -k --norsrc --keepParent "$RUNNER_TEMP/Linghan.app" "dist/$ZIP"
+          cp dist/VibeVoiceInputMethod.pkg "dist/Linghan-InputMethod-${TAG}.pkg"
           SHA=$(shasum -a 256 "dist/$ZIP" | cut -d' ' -f1)
           echo "$SHA  $ZIP" > "dist/$ZIP.sha256"
           echo "zip_sha256=$SHA" >> "$GITHUB_OUTPUT"
 
+      # A release made from a signed, locally validated bundle may have
+      # created this tag. Never replace its assets with an ad-hoc CI build.
+      - name: Check for an existing release
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+          if grep -Fxq -- "$TAG" <<< "$releases"; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Create GitHub Release
+        id: publish
+        if: steps.existing.outputs.found != 'true'
         uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
         with:
           files: |
-            dist/VibeVoiceOSS-*.zip
-            dist/VibeVoiceOSS-*.zip.sha256
+            dist/Linghan-*.zip
+            dist/Linghan-*.zip.sha256
+            dist/Linghan-InputMethod-*.pkg
           generate_release_notes: true
 
   update-cask:
     needs: build-release
+    if: needs.build-release.outputs.published != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write # push the cask branch

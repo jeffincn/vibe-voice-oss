@@ -1,9 +1,9 @@
 # Architecture
 
-Vibe Type / Vibe Voice OSS is a macOS monorepo with two product surfaces that share a thin bridge:
+灵翰 / Vibe Voice OSS is a macOS monorepo with two product surfaces that share a thin bridge:
 
 1. **Voice** — menu-bar dictation client (`VibeVoiceOSS`)
-2. **Input Method** — IMK pinyin IME (`VibeVoiceInputMethod` / Vibe Type)
+2. **Input Method** — IMK pinyin IME (`VibeVoiceInputMethod` / 灵翰)
 
 ```text
 Sources/
@@ -17,7 +17,7 @@ Sources/
 
 Resources/
   Voice/           # Info.plist, entitlements, app icon
-  InputMethod/     # RimeData, Lexicon, CandidateRanker, VibeType assets
+  InputMethod/     # RimeData, Lexicon, CandidateRanker, Linghan assets
 
 Tests/
   VoiceTests/ PinyinTests/ SharedTests/
@@ -52,10 +52,15 @@ Key event (IMK)
   → RimeEngine (librime) + Pinyin typo/fuzzy recovery
   → PhraseComposer / MixedTokenAnalyzer overlays
   → CandidateRanker (Core ML, optional)
+  → Explicit choices + PersonalVocabulary + WritingContext
   → CandidateBarWindow commit
 ```
 
-IME-only code lives under `Sources/InputMethod` and `Sources/Pinyin`. Rime schemas and dictionaries ship in `Resources/InputMethod/RimeData`.
+The IMK host lives under `Sources/InputMethod`; dictation and Pinyin both use `Sources/Pinyin`. Rime schemas and dictionaries ship in `Resources/InputMethod/RimeData`.
+
+The IMK host samples both sides of the selection at composition start. WritingContext compares competing dictionary entries with a compact spelling and word + single-character splits. It uses exact recurrence and available Chinese word vectors. The scorer abstains on weak or closely matched evidence. It does not pass document excerpts to Voice.
+
+PersonalVocabulary uses local tokenization on a background queue, short collocations, frequency, spelling feedback and recency. Writers use a file lock and atomic replacement across processes. IMK checks for changed snapshots, preserving engine indices when a learned row is already available. NativeASRClient alone adds repeated terms to the local decoder prompt. AppState learns on successful insertion or matching IMK delivery acknowledgment, filtering out words found only in generated text.
 
 ## Shared bridge
 

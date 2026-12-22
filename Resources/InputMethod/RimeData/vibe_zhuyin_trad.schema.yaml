@@ -2,7 +2,7 @@
 # Zhuyin set; the extension can map a hardware/alternate Zhuyin layout to it.
 schema:
   schema_id: vibe_zhuyin_trad
-  name: Vibe 繁體注音
+  name: 靈翰繁體注音
   version: "0.7.0"
   author: [Vibe Voice OSS contributors]
 switches:

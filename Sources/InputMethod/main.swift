@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import InputMethodKit
+import VibeVoicePinyin
 
 private enum InputSourceCommand: String {
     case register = "--register-input-source"
@@ -56,24 +57,33 @@ private func runInputSourceCommand(_ command: InputSourceCommand) -> Int32 {
             return 1
         }
     case .enable:
-        guard let parent = awaitInputSource(bundleID),
-              let mode = awaitInputSource(modeID) else {
-            fputs("error: input method or mode not found: \(bundleID), \(modeID)\n", stderr)
-            return 1
-        }
-        // A default-state input mode can be reported as enabled even when it is
-        // only a history-menu ghost and macOS skips it while cycling sources.
-        // Reset both records before enabling them so Text Input Sources writes
-        // a real per-user registration instead of accepting the stale flag.
-        _ = TISDisableInputSource(mode)
-        _ = TISDisableInputSource(parent)
-        for (source, sourceID) in [(parent, bundleID), (mode, modeID)] {
+        // Enabling the parent can recreate its modes. Fetch the live mode
+        // afterwards. Disabling an already selected parent first can leave
+        // a history-only record in Text Input Sources.
+        for id in [bundleID, modeID] {
+            guard let source = awaitInputSource(id) else { return 1 }
             let status = TISEnableInputSource(source)
-            if status != noErr {
-                fputs("warning: TISEnableInputSource(\(sourceID)) returned \(status)\n", stderr)
+            if status != noErr && !inputSourceBoolean(source, kTISPropertyInputSourceIsEnabled) {
+                fputs("error: TISEnableInputSource(\(id)) returned \(status)\n", stderr)
+                return 1
             }
         }
-        print("enabled input method and mode: \(modeID)")
+        for _ in 0..<10 {
+            let enabled = TISCreateInputSourceList(nil, false)?.takeRetainedValue() as? [TISInputSource] ?? []
+            if let live = enabled.first(where: { inputSourceID($0) == modeID }),
+               inputSourceBoolean(live, kTISPropertyInputSourceIsSelectCapable),
+               let property = TISGetInputSourceProperty(live, kTISPropertyLocalizedName) {
+                let name = Unmanaged<CFString>.fromOpaque(property).takeUnretainedValue() as String
+                print("enabled input source: \(name) (\(modeID))")
+                if name != "灵翰" && name != "Linghan" {
+                    fputs("warning: outdated input name; reopen Keyboard settings or log out\n", stderr)
+                }
+                return 0
+            }
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        fputs("error: input source missing from enabled list: \(modeID)\n", stderr)
+        return 1
     case .select:
         guard let source = awaitInputSource(modeID) else {
             fputs("error: input source not found: \(modeID)\n", stderr)
@@ -99,7 +109,11 @@ private func runInputSourceCommand(_ command: InputSourceCommand) -> Int32 {
         }
         print("selected input source: \(modeID)")
     case .rimeSmoke:
-        guard let engine = VibeVoiceRimeEngine() else {
+        // A release must work on a fresh Mac without borrowing the developer's
+        // compiled dictionaries, model override or learned selections.
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        guard let engine = VibeVoiceRimeEngine(dataDirectory: scratch) else {
             fputs("error: packaged Rime engine failed to initialize\n", stderr)
             return 1
         }
@@ -111,11 +125,23 @@ private func runInputSourceCommand(_ command: InputSourceCommand) -> Int32 {
             }
         }
         let snapshot = engine.snapshot()
-        guard !snapshot.preedit.isEmpty, !snapshot.candidates.isEmpty else {
-            fputs("error: Rime produced no preedit/candidates for nihao\n", stderr)
+        let ranker = CoreMLCandidateRanker(
+            fallback: PassthroughCandidateRanker(persistLearning: false),
+            modelURL: CandidateRankerFactory.bundledModelURL()
+        )
+        let ranked = ranker.rank(PredictionContext(preedit: snapshot.preedit, candidates: snapshot.candidates))
+        guard ranker.lastInferenceUsed, let greeting = ranked.first(where: { $0.text == "你好" }),
+              engine.selectCandidate(greeting.engineIndex) == .flushed("你好") else {
+            fputs("error: Rime/Core ML could not select 你好 (\(ranker.status))\n", stderr)
             return 1
         }
-        print("Rime smoke passed: \(snapshot.preedit) -> \(snapshot.candidates[0].text)")
+        print("Rime + Core ML passed: \(snapshot.preedit) → 你好 (committed)")
+        for (code, expected) in [("linghan", "灵翰"), ("kaixin", "😀")] {
+            guard engine.lookupCandidates(forPinyin: code).contains(where: { $0.text == expected }) else {
+                fputs("error: missing bundled dictionary entry for \(code)\n", stderr)
+                return 1
+            }
+        }
     }
     return 0
 }

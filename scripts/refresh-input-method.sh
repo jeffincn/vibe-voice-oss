@@ -93,7 +93,24 @@ PRIVILEGED=$(mktemp)
 } > "$PRIVILEGED"
 chmod 700 "$PRIVILEGED"
 
-if [[ "$NEEDS_ROOT" == 1 ]]; then
+if [[ -O "$DESTINATION" && -w "$DESTINATION" && ! -L "$DESTINATION" ]]; then
+    # A developer-owned bundle can be refreshed even if /Library/Input Methods
+    # itself is admin-only. Stage and verify before replacing its Contents.
+    swap=$(mktemp -d)
+    ditto "$SOURCE_IMK" "$swap/New.app"
+    codesign --verify --deep --strict "$swap/New.app"
+    mv "$DESTINATION/Contents" "$swap/previous"
+    if ! mv "$swap/New.app/Contents" "$DESTINATION/Contents" ||
+       ! codesign --verify --deep --strict "$DESTINATION"; then
+        if [[ -d "$DESTINATION/Contents" ]]; then
+            mv "$DESTINATION/Contents" "$swap/failed"
+        fi
+        mv "$swap/previous" "$DESTINATION/Contents"
+        echo "error: refresh failed; previous input method restored" >&2
+        exit 1
+    fi
+    rm -rf "$swap"
+elif [[ "$NEEDS_ROOT" == 1 ]]; then
     if /usr/bin/sudo -n true 2>/dev/null; then
         /usr/bin/sudo /bin/zsh "$PRIVILEGED"
     else
@@ -108,23 +125,11 @@ fi
 /usr/bin/codesign --verify --deep --strict "$DESTINATION"
 VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$DESTINATION/Contents/Info.plist")
 
-# librime's schema deployer only compiles the main translator's dictionary;
-# table_translator dictionaries (vibe_phrases, vibe_emoji) with explicit codes
-# are silently skipped. Use rime_deployer with helper schemas to compile them.
-RIME_DEPLOYER="${RIME_DEPLOYER:-$(command -v rime_deployer 2>/dev/null)}"
-SHARED_DATA="$DESTINATION/Contents/Resources/RimeData"
-USER_DATA="${HOME}/Library/Application Support/VibeVoiceOSS/Rime/User"
-STAGING="${HOME}/Library/Application Support/VibeVoiceOSS/Rime/Build"
-mkdir -p "$USER_DATA" "$STAGING"
-if [[ -n "$RIME_DEPLOYER" && -x "$RIME_DEPLOYER" ]]; then
-    for helper in "$SHARED_DATA"/vibe_*_compile.schema.yaml(N); do
-        "$RIME_DEPLOYER" --compile "$helper" "$USER_DATA" "$SHARED_DATA" "$STAGING" 2>/dev/null || true
-    done
-fi
-
 # Re-register the replaced bundle, then force-enable both its parent and mode.
 # macOS can otherwise retain a selected-but-inactive TIS record that passes
 # kTISPropertyInputSourceIsEnabled yet routes every key through ABC.
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+"$LSREGISTER" -f "$DESTINATION"
 INPUT_METHOD_EXECUTABLE="$DESTINATION/Contents/MacOS/VibeVoiceInputMethod"
 "$INPUT_METHOD_EXECUTABLE" --register-input-source
 /usr/bin/killall VibeVoiceInputMethod 2>/dev/null || true
@@ -133,4 +138,5 @@ INPUT_METHOD_EXECUTABLE="$DESTINATION/Contents/MacOS/VibeVoiceInputMethod"
 /usr/bin/killall TextInputSwitcher 2>/dev/null || true
 "$INPUT_METHOD_EXECUTABLE" --enable-input-source
 "$INPUT_METHOD_EXECUTABLE" --select-input-source
+echo "If the Keyboard pane was already open, quit and reopen System Settings to reload the name and icon."
 echo "Input method refreshed (CFBundleVersion $VERSION). Next keystroke relaunches it."

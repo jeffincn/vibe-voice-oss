@@ -1,57 +1,46 @@
-# Vibe Voice OSS
+# Linghan / 灵翰
 
-Local-first macOS menu-bar voice input. Press a hotkey to record, stop to transcribe through an OpenAI-compatible ASR server (for example [oMLX](https://github.com/ml-explore/mlx) / compatible gateways), optionally run local chat completions for translation or cleanup, then insert text at the caret.
+Linghan combines menu bar dictation and a macOS Pinyin input source. Dictate at the caret with on-device ASR or a configured endpoint. Type with Rime and local Core ML candidate ranking. The open-source project is **Vibe Voice OSS**.
 
-Licensed under the [MIT License](LICENSE).
+[Download 0.9.0](https://github.com/jeffincn/vibe-voice-oss/releases/tag/v0.9.0) · [Changelog](CHANGELOG.md) · [1.0.0 开发计划](docs/roadmap-1.0.0.md) · [License](LICENSE)
 
-## Requirements
-
-- macOS 15+
-- Apple Silicon
-- Swift 6.2 or later and the Xcode Metal toolchain
-- Optional: a local (or otherwise trusted) OpenAI-compatible ASR / LLM endpoint
+![Linghan application icon, menu bar input source and candidate panel](docs/linghan-090.png)
 
 ## Install
 
-### Option A: Homebrew (recommended)
+Requires **Apple Silicon and macOS 15 or later**. The 0.9.0 apps use Apple Development signatures. The installer package itself is unsigned and the release is not notarized. macOS may block these downloads. The source build below is an alternative.
 
-```bash
+Download the components you need from the [0.9.0 release](https://github.com/jeffincn/vibe-voice-oss/releases/tag/v0.9.0). Each has a corresponding SHA-256 file.
+
+- **Dictation:** Unzip `Linghan-v0.9.0.zip` and move `Linghan.app` to Applications. Quit old versions before opening Linghan. Allow Microphone to record and Accessibility to insert text automatically. Choose **Prepare Model** in Settings for local WhisperKit or Qwen3-ASR, or configure your own ASR endpoint.
+- **Pinyin:** Install `Linghan-InputMethod-v0.9.0.pkg`. Reopen System Settings → Keyboard → Text Input → Edit. Use **+** → Chinese, Simplified → **Linghan** (灵翰) if it is not already listed. Switch to Linghan and type `nihao` then Space to enter 你好. Pinyin alone needs no microphone or Accessibility permission.
+
+If an upgrade leaves a stale name or a blank icon, switch to ABC and remove and re-add just the Linghan entry. If macOS has not discovered the new input source, save your work and log out and back in.
+
+### Homebrew (dictation only in 0.9.0)
+
+```zsh
 brew tap jeffincn/vibe-voice-oss https://github.com/jeffincn/vibe-voice-oss
-brew install --cask vibe-voice-oss
+brew install --cask jeffincn/vibe-voice-oss/vibe-voice-oss
 ```
 
-The app is not notarized by Apple yet. If macOS reports the app is damaged or can't be opened, install with:
+Install the separate Pinyin package above for the system input source.
 
-```bash
-brew install --cask --no-quarantine vibe-voice-oss
-```
+### Build from source
 
-If an old copy already exists at `/Applications/Vibe Voice OSS.app`, remove it first or force-overwrite:
+Use Swift 6.2 or later with Xcode and its Metal toolchain. SwiftPM builds both executables. Packaging bundles the Rime dependencies and compiles the Core ML model. No Python setup is required to build the apps.
 
-```bash
-rm -rf "/Applications/Vibe Voice OSS.app"
-brew install --cask vibe-voice-oss
-# or
-brew install --cask --force vibe-voice-oss
-```
-
-### Option B: Build from source
-
-1. Build and run:
-
-```bash
+```zsh
+brew install librime
 zsh scripts/build-app.sh
 open "/Applications/Vibe Voice OSS.app"
 ```
 
-By default the app uses **Integrated ASR** with WhisperKit. Use **Prepare Model** in Settings to download or repair the selected local ASR model. Qwen3-ASR is available through `mlx-swift-asr` and defaults to the Hugging Face repo `mlx-community/Qwen3-ASR-0.6B-6bit`; you can also point it at an existing local MLX model directory. You can switch the ASR mode to an OpenAI-compatible API endpoint in Settings.
+Developer builds keep the existing file name `Vibe Voice OSS.app` in `dist/` and `/Applications`, and bundle ID `app.vibevoice.oss.macos`. For a fresh Pinyin install use `dist/VibeVoiceInputMethod.pkg`. The script uses a configured identity, a project signing certificate or Apple Development when available. Ad-hoc signing can require granting Accessibility again after each build.
 
-The build installs **Vibe Voice OSS** (bundle id `app.vibevoice.oss.macos`, version **0.8.0**) into both `dist/` and `/Applications`.
-Allow Microphone for recording. For automatic insertion, enable **Vibe Voice OSS** in System Settings → Privacy & Security → Accessibility. If an older entry no longer works, remove it and add `/Applications/Vibe Voice OSS.app`. The separate **Vibe Type** input method does not need this permission.
+## Learning across dictation and Pinyin
 
-See the [Changelog](CHANGELOG.md) for upgrade guidance and a complete summary of changes since 0.4.
-
-The build script prefers an Apple Development identity from your keychain so Accessibility grants survive rebuilds; without one it falls back to ad-hoc signing.
+Selecting fragments and dictating phrases both contribute to a local Chinese vocabulary. After saying “星河引擎”, try `xh` or `xignhe` for 星河. Repeated terms also inform local Qwen and Whisper recognition. In supported editors, nearby paragraphs and text after the caret help distinguish splits such as `fang an` (方案) and `fan gan` (反感). Results depend on available context. See [privacy and learning controls](docs/privacy.md#what-stays-local).
 
 ## Settings
 

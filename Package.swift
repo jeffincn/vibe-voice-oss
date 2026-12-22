@@ -12,7 +12,7 @@ import Foundation
 ///
 /// Resources:
 /// - Resources/Voice          → app Info.plist, entitlements, icon
-/// - Resources/InputMethod    → RimeData, Lexicon, CandidateRanker, VibeType assets
+/// - Resources/InputMethod    → RimeData, Lexicon, CandidateRanker, Linghan assets
 
 // The packaging script validates this prefix before invoking SwiftPM. Do not
 // probe the filesystem here: SwiftPM caches manifest evaluation, which can

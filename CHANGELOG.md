@@ -1,5 +1,15 @@
 # Changelog
 
+## Linghan / 灵翰 0.9.0
+
+Dictation build 118 · Pinyin build 61 · macOS 15+ on Apple Silicon
+
+- The app and input source now display **Linghan** in English and **灵翰** in Simplified Chinese. A 22 × 16 pt template badge follows the system tint. The candidate panel and 中/英 indicator have transparent corners and use macOS colors.
+- Pinyin deploys its own Rime schemas and includes the 灵翰 entry. Local Core ML ranks word and sentence candidates, with a bundled model fallback and a working non-model path.
+- Pinyin choices and delivered dictation now teach one local vocabulary. Short codes, common typos and adjacent words can recover learned terms. Document context on both sides of the caret helps distinguish competing spellings. Turn off or clear shared learning in General settings.
+- Dictation results go back to the initiating input session. Consumed text is cleared from the bridge. Composition diagnostics are off by default.
+- Separate dictation ZIP and Pinyin installer with SHA-256 checksums. The Homebrew cask installs dictation only; see [installation and upgrade instructions](README.md#install).
+
 ## Vibe Voice OSS 0.8.0
 
 ### Build 104

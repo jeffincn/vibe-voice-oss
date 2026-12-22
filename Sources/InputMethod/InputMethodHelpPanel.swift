@@ -73,7 +73,7 @@ final class InputMethodHelpPanel {
     }
 
     private static var localizedTitle: String {
-        prefersChinese ? "灵翰快捷键说明" : "LingHan Shortcuts"
+        prefersChinese ? "灵翰快捷键说明" : "Linghan Shortcuts"
     }
 
     private static var helpBody: String {
@@ -87,7 +87,7 @@ final class InputMethodHelpPanel {
             · ↑ / ↓ — 翻页
 
             输入与模式
-            · 左 Shift 轻点 — 中 / 英切换（出现 中↔EN 提示）
+            · 左 Shift 轻点 — 中 / 英切换（出现 中↔英 提示）
             · Esc — 清空当前编码
             · Return — 确认 / 上屏
             · 退格 — 删除编码
@@ -97,13 +97,13 @@ final class InputMethodHelpPanel {
               woxiwangkeyiyongtablaiqiehuan → 我希望可以用 tab 来切换
               woxiangyongcoreml… → 我想用 Core ML …
             · 支持键盘键名与常见开发词（Tab、Shift、Enter、Swift、Docker 等）
-            · 候选左侧带图标的条目为智能组句 / 纠错结果
+            · 点按候选可上屏，悬停可查看完整词句及纠错提示
 
             语音输入
-            · 菜单栏选择「语音输入」，或使用主应用 Vibe Voice OSS 的录音快捷键
+            · 菜单栏选择「语音输入」，或使用灵翰的录音快捷键
 
             更多
-            ·「打开主应用…」可启动 Vibe Voice OSS 进行 ASR / 模型等设置
+            ·「打开灵翰…」可进行 ASR / 模型等设置
             ·「日志…」打开混输调试日志目录
             ·「使用说明（GitHub）…」查看项目文档
             """
@@ -117,7 +117,7 @@ final class InputMethodHelpPanel {
         · ↑ / ↓ — previous / next page
 
         Typing & mode
-        · Tap left Shift — Chinese / English toggle (中↔EN HUD)
+        · Tap left Shift — Chinese / English toggle (中↔英 HUD)
         · Esc — clear composition
         · Return — confirm / commit
         · Delete — backspace code
@@ -127,13 +127,13 @@ final class InputMethodHelpPanel {
           woxiwangkeyiyongtablaiqiehuan → 我希望可以用 tab 来切换
           woxiangyongcoreml… → 我想用 Core ML …
         · Keyboard / coding terms (Tab, Shift, Enter, Swift, Docker, …) are recognized
-        · Rows with an icon are smart phrase / typo-fix results
+        · Click to commit; hover to see the full phrase or correction hint
 
         Voice
-        · Use “Voice Input” in this menu, or the hotkey in Vibe Voice OSS
+        · Use “Voice Input” in this menu, or the hotkey in Linghan
 
         More
-        · “Open Main App…” launches Vibe Voice OSS for ASR / model settings
+        · “Open Linghan…” launches the app for ASR / model settings
         · “Logs…” opens the mixed-input debug log folder
         · “Documentation (GitHub)…” opens the project README
         """

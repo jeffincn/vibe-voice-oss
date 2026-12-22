@@ -6,7 +6,7 @@ import Foundation
 let root = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()
     .deletingLastPathComponent()
-let sourceURL = root.appendingPathComponent("Resources/InputMethod/LingHanColor.svg")
+let sourceURL = root.appendingPathComponent("Resources/InputMethod/LinghanColor.svg")
 let outputURL = URL(fileURLWithPath: CommandLine.arguments.dropFirst().first
     ?? root.appendingPathComponent("Resources/Voice/VibeVoiceOSS.icns").path)
 
@@ -17,7 +17,7 @@ guard let source = NSImage(contentsOf: sourceURL) else {
 
 let fileManager = FileManager.default
 let iconsetURL = fileManager.temporaryDirectory
-    .appendingPathComponent("VibeType-\(UUID().uuidString).iconset")
+    .appendingPathComponent("Linghan-\(UUID().uuidString).iconset")
 try fileManager.createDirectory(at: iconsetURL, withIntermediateDirectories: true)
 defer { try? fileManager.removeItem(at: iconsetURL) }
 

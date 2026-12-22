@@ -81,6 +81,9 @@ MLX_BUNDLE="$STAGED_APP/Contents/Resources/mlx-swift_Cmlx.bundle"
 mkdir -p "$MLX_BUNDLE"
 cp "$METALLIB" "$MLX_BUNDLE/default.metallib"
 cp "$ROOT/Resources/Voice/Info.plist" "$STAGED_APP/Contents/Info.plist"
+for lproj in "$ROOT/Resources/Voice"/*.lproj(N); do
+    ditto "$lproj" "$STAGED_APP/Contents/Resources/${lproj:t}"
+done
 cp "$ROOT/Resources/Voice/${ICON_NAME}.icns" "$STAGED_APP/Contents/Resources/${ICON_NAME}.icns"
 if [[ -d "$ROOT/Resources/InputMethod/Lexicon" ]]; then
     ditto "$ROOT/Resources/InputMethod/Lexicon" "$STAGED_APP/Contents/Resources/Lexicon"
@@ -94,12 +97,8 @@ mkdir -p "$IMK_STAGED/Contents/MacOS" "$IMK_STAGED/Contents/Resources"
 cp "$ROOT/.build/release/${INPUT_METHOD_EXECUTABLE}" "$IMK_STAGED/Contents/MacOS/${INPUT_METHOD_EXECUTABLE}"
 cp "$ROOT/Sources/InputMethod/InputMethodInfo.plist" "$IMK_STAGED/Contents/Info.plist"
 printf 'APPL????' > "$IMK_STAGED/Contents/PkgInfo"
-cp "$ROOT/Resources/Voice/${ICON_NAME}.icns" "$IMK_STAGED/Contents/Resources/VibeVoice.icns"
-# Place the canonical toolbar SVG on a 32×22 pt rounded tile matching the
-# dimensions and background treatment of Apple's input-source icons.
-swift "$ROOT/scripts/generate-input-method-menu-icon.swift" "$ROOT/Resources/InputMethod/VibeTypeMenu.png"
-cp "$ROOT/Resources/InputMethod/VibeTypeMenu.png" "$IMK_STAGED/Contents/Resources/VibeTypeMenu.png"
-cp "$ROOT/Resources/InputMethod/VibeTypeMenu@2x.png" "$IMK_STAGED/Contents/Resources/VibeTypeMenu@2x.png"
+cp "$ROOT/Resources/Voice/${ICON_NAME}.icns" "$IMK_STAGED/Contents/Resources/Linghan.icns"
+swift "$ROOT/scripts/generate-input-method-menu-icon.swift" "$IMK_STAGED/Contents/Resources/LinghanTemplate.pdf"
 # Without these the input source list falls back to showing the raw mode identifier.
 for lproj in "$ROOT/Sources/InputMethod"/*.lproj(N); do
     ditto "$lproj" "$IMK_STAGED/Contents/Resources/${lproj:t}"
@@ -110,61 +109,59 @@ fi
 if [[ -d "$ROOT/Resources/InputMethod/Lexicon" ]]; then
     ditto "$ROOT/Resources/InputMethod/Lexicon" "$IMK_STAGED/Contents/Resources/Lexicon"
 fi
-# The Core ML candidate reranker. Without it the input method still works and
-# falls back to Rime's own order, so a missing model is a warning, not a stop.
-if [[ -d "$ROOT/Resources/InputMethod/CandidateRanker/VibeCandidateRanker.mlmodelc" ]]; then
-    # Only the compiled model is loadable at runtime; the .mlmodel spec and the
-    # manifest stay in the repo rather than inside a sealed bundle.
-    ditto "$ROOT/Resources/InputMethod/CandidateRanker/VibeCandidateRanker.mlmodelc" \
-        "$IMK_STAGED/Contents/Resources/CandidateRanker/VibeCandidateRanker.mlmodelc"
-else
-    echo "warning: VibeCandidateRanker.mlmodelc missing; candidates will use Rime order only" >&2
-    echo "  Regenerate with: python3 scripts/generate-candidate-ranker-model.py" >&2
-fi
+# Build the published model spec with the target SDK. A missing model can
+# fall back at runtime, but a release must pass actual packaged inference.
+RANKER="$IMK_STAGED/Contents/Resources/CandidateRanker"
+mkdir -p "$RANKER"
+xcrun coremlcompiler compile "$ROOT/Resources/InputMethod/CandidateRanker/VibeCandidateRanker.mlmodel" "$RANKER"
 
-# When Homebrew librime is available, make the IMK bundle self-contained so
-# it does not depend on a developer's Homebrew prefix at runtime. The C target
-# still builds a no-op adapter on machines without librime and falls back to
-# the built-in pinyin engine.
+# Follow the linked libraries instead of copying every alias from a fixed
+# list of Homebrew formulae. Include transitive dependencies of the plugins.
 IMK_FRAMEWORKS="$IMK_STAGED/Contents/Frameworks"
-if [[ -f "$RIME_PREFIX/lib/librime.1.dylib" ]]; then
-    mkdir -p "$IMK_FRAMEWORKS"
-    cp -L "$RIME_PREFIX/lib/librime.1.dylib" "$IMK_FRAMEWORKS/librime.1.dylib"
-    for dependency_prefix in glog yaml-cpp gflags leveldb marisa opencc lua snappy; do
-        for dependency in /opt/homebrew/opt/$dependency_prefix/lib/*.dylib(N); do
-            cp -L "$dependency" "$IMK_FRAMEWORKS/${dependency:t}"
-        done
-    done
-    # Homebrew bottles are often admin-owned and read-only; copied bundle code
-    # must be writable for xattr cleanup and install-name rewriting.
-    chmod -R u+rw "$IMK_FRAMEWORKS"
-    if [[ -d "$RIME_PREFIX/lib/rime-plugins" && -d "$IMK_STAGED/Contents/Resources/RimeData" ]]; then
-        mkdir -p "$IMK_STAGED/Contents/Resources/RimeData/rime-plugins"
-        for plugin in "$RIME_PREFIX/lib/rime-plugins"/*.dylib(N); do
-            cp -L "$plugin" "$IMK_STAGED/Contents/Resources/RimeData/rime-plugins/${plugin:t}"
-        done
-        chmod -R u+rw "$IMK_STAGED/Contents/Resources/RimeData/rime-plugins"
+IMK_PLUGINS="$IMK_STAGED/Contents/Resources/RimeData/rime-plugins"
+NOTICES="$IMK_STAGED/Contents/Resources/Licenses"
+mkdir -p "$IMK_FRAMEWORKS" "$IMK_PLUGINS" "$NOTICES"
+binaries=("$IMK_STAGED/Contents/MacOS/$INPUT_METHOD_EXECUTABLE")
+for plugin in "$RIME_PREFIX/lib/rime-plugins"/*.dylib(N); do
+    cp -L "$plugin" "$IMK_PLUGINS/${plugin:t}"
+    binaries+=("$IMK_PLUGINS/${plugin:t}")
+done
+
+for (( i=1; i<=${#binaries}; ++i )); do
+    binary="${binaries[i]}"
+    chmod u+rw "$binary"
+    relative="@loader_path/../Frameworks"
+    if [[ "$binary" == "$IMK_PLUGINS"/* ]]; then
+        relative="@loader_path/../../Frameworks"
+    elif [[ "$binary" == "$IMK_FRAMEWORKS"/* ]]; then
+        relative="@loader_path"
     fi
-    install_name_tool -id "@rpath/librime.1.dylib" "$IMK_FRAMEWORKS/librime.1.dylib"
-    install_name_tool -change "$RIME_PREFIX/lib/librime.1.dylib" "@loader_path/../Frameworks/librime.1.dylib" "$IMK_STAGED/Contents/MacOS/${INPUT_METHOD_EXECUTABLE}"
-    for binary in "$IMK_FRAMEWORKS"/*.dylib(N) "$IMK_STAGED/Contents/Resources/RimeData/rime-plugins"/*.dylib(N); do
-        [[ -f "$binary" ]] || continue
-        while read -r dependency_path; do
-            [[ "$dependency_path" == /opt/homebrew/opt/*/lib/*.dylib ]] || continue
-            dependency_name="${dependency_path:t}"
-            if [[ -f "$IMK_FRAMEWORKS/$dependency_name" ]]; then
-                if [[ "$binary" == */RimeData/rime-plugins/* ]]; then
-                    install_name_tool -change "$dependency_path" "@loader_path/../../Frameworks/$dependency_name" "$binary"
-                else
-                    install_name_tool -change "$dependency_path" "@loader_path/$dependency_name" "$binary"
-                fi
+    if [[ "$binary" == *.dylib ]]; then
+        install_name_tool -id "@rpath/${binary:t}" "$binary"
+    fi
+    while IFS= read -r dependency; do
+        case "$dependency" in
+            /System/*|/usr/lib/*|@loader_path/*) continue ;;
+            @rpath/librime.1.dylib) original="$RIME_PREFIX/lib/librime.1.dylib" ;;
+            @rpath/*) continue ;;
+            /*) original="$dependency" ;;
+            *) continue ;;
+        esac
+        name="${original:t}"
+        if [[ ! -f "$IMK_FRAMEWORKS/$name" ]]; then
+            cp -L "$original" "$IMK_FRAMEWORKS/$name"
+            binaries+=("$IMK_FRAMEWORKS/$name")
+            prefix="${original:h:h}"
+            if [[ -f "$prefix/include/lua/lua.h" ]]; then
+                sed -n '/^\* Copyright/,/^\*\*\*/p' "$prefix/include/lua/lua.h" > "$NOTICES/lua-LICENSE"
             fi
-        done < <(otool -L "$binary" | sed -n '2,$ s/^[[:space:]]*\([^ ]*\.dylib\).*/\1/p')
-        if [[ "$binary" == */RimeData/rime-plugins/* ]]; then
-            install_name_tool -change "@rpath/librime.1.dylib" "@loader_path/../../Frameworks/librime.1.dylib" "$binary" 2>/dev/null || true
+            for notice in "$prefix"/{LICENSE*,COPYING*}(N.); do
+                cp "$notice" "$NOTICES/${prefix:t}-${notice:t}"
+            done
         fi
-    done
-fi
+        install_name_tool -change "$dependency" "$relative/$name" "$binary"
+    done < <(otool -L "$binary" | sed -n '2,$ s/^[[:space:]]*\(.*\.dylib\) (compatibility .*/\1/p')
+done
 
 xattr -cr "$STAGED_APP"
 if [[ -z "$IDENTITY" ]]; then
@@ -182,8 +179,7 @@ if [[ -z "$IDENTITY" ]]; then
 fi
 
 # --deep is deprecated for signing (it is still the right flag for verification).
-# There is no nested Mach-O code in the bundle, so a plain signature seals
-# everything; the metallib is sealed as a resource.
+# Sign nested libraries and IMK first, then seal the outer bundle.
 SIGN_ARGS=(--force --timestamp=none)
 IMK_ENTITLEMENTS="$ROOT/Resources/InputMethod/VibeVoiceInputMethod.entitlements"
 if [[ ! -f "$IMK_ENTITLEMENTS" ]]; then
@@ -375,7 +371,7 @@ done
 if [[ -z "${VIBE_VOICE_SKIP_IMK_REFRESH:-}" ]]; then
     zsh "$ROOT/scripts/refresh-input-method.sh" \
         "$APPLICATIONS_APP/Contents/Library/Input Methods/$INPUT_METHOD_BUNDLE_NAME" \
-        || true
+        || echo "Warning: input source refresh failed; install the .pkg and log in again." >&2
 fi
 
 echo "$APP"

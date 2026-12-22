@@ -1,4 +1,5 @@
 import Foundation
+import NaturalLanguage
 import Testing
 @testable import VibeVoicePinyin
 
@@ -38,6 +39,31 @@ struct PhraseComposerTests {
         #expect(yiChu.contains(where: { $0.text == "移除" }))
         let liMian = Self.lexicon.bestEntry(forCompactCode: "limian")
         #expect(liMian?.text == "里面")
+    }
+
+    @Test func alternateSyllableBoundariesUseBothSidesAndKeepSelectionIndices() {
+        let page = [RimeCandidate(text: "方案", engineIndex: 2), RimeCandidate(text: "反感", engineIndex: 6)]
+        let earlier = "这种做法让我反感。\n" + String(repeating: "甲", count: 700)
+        let context = WritingContext(before: earlier, after: "", embedding: nil)
+        #expect(context.resolve(page, raw: "fangan", lexicon: Self.lexicon).first == page[1])
+        let later = WritingContext(before: "", after: "，还是原来的方案？", embedding: nil)
+        #expect(later.resolve(Array(page.reversed()), raw: "fangan", lexicon: Self.lexicon).first == page[0])
+        let ambiguous = WritingContext(before: earlier, after: "方案", embedding: nil)
+        #expect(ambiguous.resolve(page, raw: "fangan", lexicon: Self.lexicon) == page)
+        #expect(context.resolve(page, raw: "fang'an", lexicon: Self.lexicon) == page)
+    }
+
+    @Test func semanticEvidenceCanRecoverAWordOrAWordAndACharacter() throws {
+        guard let vectors = NLEmbedding.wordEmbedding(for: .simplifiedChinese),
+              vectors.contains("陕西"), vectors.contains("西安") else { return }
+        let page = [RimeCandidate(text: "先", engineIndex: 2)]
+        let context = WritingContext(before: "我们在陕西旅行。\n下一站参观", after: "城墙。", embedding: vectors)
+        #expect(context.resolve(page, raw: "xian", lexicon: Self.lexicon).first?.text == "西安")
+        #expect(context.resolve([], raw: "xianren", lexicon: Self.lexicon).first?.text == "西安人")
+        let noEvidence = WritingContext(before: "我想", after: "去", embedding: vectors)
+        #expect(noEvidence.resolve(page, raw: "xian", lexicon: Self.lexicon) == page)
+        let right = WritingContext(before: "", after: "的镜框和镜片", embedding: vectors)
+        #expect(right.resolve([RimeCandidate(text: "眼睛")], raw: "yanjing", lexicon: Self.lexicon).first?.text == "眼镜")
     }
 
     @Test func segmentsCommonPinyin() {

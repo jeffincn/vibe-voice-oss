@@ -1,84 +1,54 @@
 #!/usr/bin/env swift
 import AppKit
-import Foundation
 
-/// Places the canonical toolbar SVG on a macOS-style rounded input-source tile.
-/// The calligraphic paths and proportions stay untouched; only the surrounding
-/// canvas, neutral background, and inset are added to match Apple's 32×22 pt
-/// input-source icons.
-let root = URL(fileURLWithPath: #filePath)
-    .deletingLastPathComponent()
-    .deletingLastPathComponent()
-let sourceURL = root.appendingPathComponent("Resources/InputMethod/LingHanToolbar.svg")
-let outputURL = URL(fileURLWithPath: CommandLine.arguments.dropFirst().first
-    ?? root.appendingPathComponent("Resources/InputMethod/VibeTypeMenu.png").path)
-
-guard let source = NSImage(contentsOf: sourceURL) else {
-    fputs("error: missing toolbar SVG at \(sourceURL.path)\n", stderr)
-    exit(1)
+// Legacy IMK sources use the displayed plate, not SCIM's internal 16 pt
+// square. A single PDF keeps the counters sharp at both 1x and 2x.
+let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+let output = URL(fileURLWithPath: CommandLine.arguments.dropFirst().first
+    ?? root.appendingPathComponent("Resources/InputMethod/LinghanTemplate.pdf").path)
+var box = CGRect(x: 0, y: 0, width: 22, height: 16)
+guard let pdf = CGContext(output as CFURL, mediaBox: &box, nil) else {
+    fatalError("Could not write Linghan input source icon")
 }
 
-let pointSize = NSSize(width: 32, height: 22)
+pdf.beginPDFPage(nil)
+pdf.addPath(CGPath(roundedRect: box, cornerWidth: 2.5, cornerHeight: 2.5, transform: nil))
 
-func writeVariant(scale: Int, to url: URL) throws {
-    let pixelWidth = Int(pointSize.width) * scale
-    let pixelHeight = Int(pointSize.height) * scale
-    guard let bitmap = NSBitmapImageRep(
-        bitmapDataPlanes: nil,
-        pixelsWide: pixelWidth,
-        pixelsHigh: pixelHeight,
-        bitsPerSample: 8,
-        samplesPerPixel: 4,
-        hasAlpha: true,
-        isPlanar: false,
-        colorSpaceName: .deviceRGB,
-        bytesPerRow: 0,
-        bitsPerPixel: 0
-    ) else {
-        throw NSError(domain: "LingHanIcon", code: 1)
-    }
-    bitmap.size = pointSize
-
-    NSGraphicsContext.saveGraphicsState()
-    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
-    NSColor.clear.setFill()
-    NSRect(origin: .zero, size: pointSize).fill()
-
-    // Neutral light gray remains legible on both light and dark menu surfaces,
-    // matching the background treatment used by ABC and Apple's Pinyin icon.
-    NSColor(deviceWhite: 0.94, alpha: 1).setFill()
-    NSBezierPath(
-        roundedRect: NSRect(origin: .zero, size: pointSize),
-        xRadius: 6,
-        yRadius: 6
-    ).fill()
-
-    let markSize: CGFloat = 16
-    source.draw(
-        in: NSRect(
-            x: (pointSize.width - markSize) / 2,
-            y: (pointSize.height - markSize) / 2,
-            width: markSize,
-            height: markSize
-        ),
-        from: .zero,
-        operation: .sourceOver,
-        fraction: 1,
-        respectFlipped: true,
-        hints: [.interpolation: NSImageInterpolation.high]
-    )
-    NSGraphicsContext.restoreGraphicsState()
-
-    guard let png = bitmap.representation(using: .png, properties: [:]) else {
-        throw NSError(domain: "LingHanIcon", code: 2)
-    }
-    try png.write(to: url)
+// Carve a compact 灵 into the keycap. Three horizontal strokes are spaced
+// on the pixel grid so the character remains legible in the menu bar.
+pdf.translateBy(x: 0, y: box.height)
+pdf.scaleBy(x: 1, y: -1)
+let mark = CGMutablePath()
+mark.move(to: CGPoint(x: 6.5, y: 2.5))
+for (x, y) in [(15.5, 2.5), (15.5, 7.5), (6.5, 7.5), (6.5, 6.5),
+               (14, 6.5), (14, 5.5), (7, 5.5), (7, 4.5), (14, 4.5),
+               (14, 3.5), (6.5, 3.5)] {
+    mark.addLine(to: CGPoint(x: x, y: y))
 }
+mark.closeSubpath()
+mark.move(to: CGPoint(x: 10.25, y: 8))
+mark.addLine(to: CGPoint(x: 11.75, y: 8))
+mark.addQuadCurve(to: CGPoint(x: 16.5, y: 12.5), control: CGPoint(x: 12, y: 11.25))
+mark.addLine(to: CGPoint(x: 16, y: 13.7))
+mark.addQuadCurve(to: CGPoint(x: 11, y: 10.7), control: CGPoint(x: 12.5, y: 13))
+mark.addQuadCurve(to: CGPoint(x: 6, y: 13.7), control: CGPoint(x: 9.5, y: 13))
+mark.addLine(to: CGPoint(x: 5.5, y: 12.5))
+mark.addQuadCurve(to: CGPoint(x: 10.25, y: 8), control: CGPoint(x: 10, y: 11.25))
+mark.closeSubpath()
+for sign: CGFloat in [-1, 1] {
+    mark.move(to: CGPoint(x: 11 + sign * 4, y: 8))
+    mark.addLine(to: CGPoint(x: 11 + sign * 2.25, y: 10))
+    mark.addLine(to: CGPoint(x: 11 + sign * 3.3, y: 10.75))
+    mark.addLine(to: CGPoint(x: 11 + sign * 5, y: 8.75))
+    mark.closeSubpath()
+}
+pdf.addPath(mark)
+pdf.setFillColor(gray: 0, alpha: 1)
+pdf.drawPath(using: .eoFill)
+pdf.endPDFPage()
+pdf.closePDF()
 
-// The base file carries the 32×22 pt logical size; @2x provides Retina detail.
-let retinaURL = outputURL.deletingLastPathComponent().appendingPathComponent(
-    "\(outputURL.deletingPathExtension().lastPathComponent)@2x.png"
-)
-try writeVariant(scale: 1, to: outputURL)
-try writeVariant(scale: 2, to: retinaURL)
-print(outputURL.path)
+guard let image = NSImage(contentsOf: output), image.size == box.size,
+      image.representations.first is NSPDFImageRep else {
+    fatalError("Expected a 22 × 16 pt vector input source template")
+}

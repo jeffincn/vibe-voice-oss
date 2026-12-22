@@ -41,6 +41,10 @@ public struct PredictionContext: Sendable, Equatable {
 
     public static let contextCharacterLimit = 512
 
+    var pendingPreedit: String {
+        preedit.hasPrefix(committedPrefix) ? String(preedit.dropFirst(committedPrefix.count)) : preedit
+    }
+
     public init(
         preedit: String,
         committedPrefix: String = "",
@@ -119,6 +123,7 @@ public protocol CandidateRanker: AnyObject {
     var status: CandidateRankerStatus { get }
     func rank(_ context: PredictionContext) -> [RimeCandidate]
     func record(_ candidate: RimeCandidate, context: PredictionContext)
+    func undo(_ candidate: RimeCandidate, context: PredictionContext)
 }
 
 /// Deterministic fallback used whenever a model is not installed. It preserves
@@ -135,23 +140,27 @@ public final class PassthroughCandidateRanker: CandidateRanker {
     }
 
     public func rank(_ context: PredictionContext) -> [RimeCandidate] {
-        guard persistLearning else { return context.candidates }
-        // Swift's sort is not stable, so candidates the user has never accepted
-        // would otherwise be shuffled out of Rime's order for no reason.
-        return context.candidates
-            .enumerated()
-            .sorted { left, right in
-                let leftScore = stats.score(prefix: context.preedit, candidate: left.element.text)
-                let rightScore = stats.score(prefix: context.preedit, candidate: right.element.text)
-                if leftScore == rightScore { return left.offset < right.offset }
-                return leftScore > rightScore
-            }
-            .map(\.element)
+        applyPreferences(context.candidates, preedit: context.pendingPreedit)
+    }
+
+    func applyPreferences(_ rows: [RimeCandidate], preedit: String) -> [RimeCandidate] {
+        guard persistLearning, rows.count > 1, preedit.count <= 40 else { return rows }
+        let counts = rows.map { stats.score(prefix: preedit, candidate: $0.text) }
+        guard counts.contains(where: { $0 > 0 }) else { return rows }
+        return rows.indices.sorted { left, right in
+            if counts[left] == counts[right] { return left < right }
+            return counts[left] > counts[right]
+        }.map { rows[$0] }
     }
 
     public func record(_ candidate: RimeCandidate, context: PredictionContext) {
-        guard persistLearning else { return }
-        stats.record(prefix: context.preedit, candidate: candidate.text)
+        guard persistLearning, candidate.text.count <= 6, context.preedit.count <= 40 else { return }
+        stats.adjust(prefix: context.pendingPreedit, candidate: candidate.text, by: 1)
+    }
+
+    public func undo(_ candidate: RimeCandidate, context: PredictionContext) {
+        guard persistLearning, candidate.text.count <= 6, context.preedit.count <= 40 else { return }
+        stats.adjust(prefix: context.pendingPreedit, candidate: candidate.text, by: -1)
     }
 }
 
@@ -173,8 +182,6 @@ public final class CoreMLCandidateRanker: CandidateRanker {
     public private(set) var lastInferenceUsed = false
     #if canImport(CoreML)
     private var model: MLModel?
-    private var inputName: String?
-    private var outputName: String?
     #endif
 
     public init(
@@ -191,14 +198,15 @@ public final class CoreMLCandidateRanker: CandidateRanker {
         }
         do {
             let loaded = try MLModel(contentsOf: modelURL)
-            guard let input = loaded.modelDescription.inputDescriptionsByName.keys.sorted().first,
-                  let output = loaded.modelDescription.outputDescriptionsByName.keys.sorted().first else {
-                status = .unavailable("Candidate model has no input/output")
+            let description = loaded.modelDescription
+            guard let input = description.inputDescriptionsByName["features"]?.multiArrayConstraint,
+                  input.shape == [NSNumber(value: Self.featureCount)], input.dataType == .double,
+                  let output = description.outputDescriptionsByName["score"]?.multiArrayConstraint,
+                  output.shape == [1], output.dataType == .double else {
+                status = .unavailable("Expected features[256] → score[1] (Double)")
                 return
             }
             model = loaded
-            inputName = input
-            outputName = output
             status = .ready(version: modelURL.deletingPathExtension().lastPathComponent)
         } catch {
             status = .unavailable(error.localizedDescription)
@@ -211,25 +219,21 @@ public final class CoreMLCandidateRanker: CandidateRanker {
     public func rank(_ context: PredictionContext) -> [RimeCandidate] {
         lastInferenceUsed = false
         #if canImport(CoreML)
-        guard let model, let inputName, let outputName, context.candidates.count > 1 else {
+        guard let model, context.candidates.count > 1 else {
             return fallback.rank(context)
         }
         var scores: [Double] = []
         scores.reserveCapacity(context.candidates.count)
         for candidate in context.candidates {
-            guard let score = score(
-                candidate: candidate,
-                context: context,
-                model: model,
-                inputName: inputName,
-                outputName: outputName
-            ) else {
+            guard let score = score(candidate: candidate, context: context, model: model),
+                  score.isFinite else {
                 return fallback.rank(context)
             }
             scores.append(score)
         }
         lastInferenceUsed = true
-        return reorder(context.candidates, scores: scores)
+        let ordered = reorder(context.candidates, scores: scores)
+        return fallback.applyPreferences(ordered, preedit: context.pendingPreedit)
         #else
         return fallback.rank(context)
         #endif
@@ -260,9 +264,7 @@ public final class CoreMLCandidateRanker: CandidateRanker {
     private func score(
         candidate: RimeCandidate,
         context: PredictionContext,
-        model: MLModel,
-        inputName: String,
-        outputName: String
+        model: MLModel
     ) -> Double? {
         let values = Self.sentenceFeatures(candidate: candidate, context: context)
         guard let features = try? MLMultiArray(
@@ -271,13 +273,11 @@ public final class CoreMLCandidateRanker: CandidateRanker {
         ) else { return nil }
         for (index, value) in values.enumerated() { features[index] = NSNumber(value: value) }
         guard let provider = try? MLDictionaryFeatureProvider(dictionary: [
-            inputName: MLFeatureValue(multiArray: features)
+            "features": MLFeatureValue(multiArray: features)
         ]),
         let result = try? model.prediction(from: provider),
-        let value = result.featureValue(for: outputName) else { return nil }
-        if value.type == .double { return value.doubleValue }
-        if let array = value.multiArrayValue, array.count > 0 { return array[0].doubleValue }
-        return nil
+        let array = result.featureValue(for: "score")?.multiArrayValue, array.count == 1 else { return nil }
+        return array[0].doubleValue
     }
     #endif
 
@@ -362,6 +362,10 @@ public final class CoreMLCandidateRanker: CandidateRanker {
     public func record(_ candidate: RimeCandidate, context: PredictionContext) {
         fallback.record(candidate, context: context)
     }
+
+    public func undo(_ candidate: RimeCandidate, context: PredictionContext) {
+        fallback.undo(candidate, context: context)
+    }
 }
 
 public enum CandidateRankerFactory {
@@ -369,24 +373,34 @@ public enum CandidateRankerFactory {
 
     public static func make(persistLearning: Bool = true) -> CandidateRanker {
         let fallback = PassthroughCandidateRanker(persistLearning: persistLearning)
-        guard let url = modelURL() else { return fallback }
-        let ranker = CoreMLCandidateRanker(fallback: fallback, modelURL: url)
-        if case .ready = ranker.status { return ranker }
+        return make(fallback: fallback, override: downloadedModelURL, bundled: bundledModelURL())
+    }
+
+    static func make(fallback: PassthroughCandidateRanker, override: URL?, bundled: URL?) -> CandidateRanker {
+        // A truncated or incompatible local update must not mask the shipping model.
+        for url in [override, bundled].compactMap({ $0 }) {
+            let ranker = CoreMLCandidateRanker(fallback: fallback, modelURL: url)
+            if case .ready = ranker.status { return ranker }
+        }
         return fallback
     }
 
-    /// A model dropped into Application Support wins, so a retrained scorer can
-    /// be tried without reinstalling the input method. The bundled copy keeps
-    /// the input method working offline out of the box.
-    public static func modelURL(bundle: Bundle = .main) -> URL? {
+    private static var downloadedModelURL: URL? {
         let downloaded = FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent(
                 "VibeVoiceOSS/Models/CandidateRanker/VibeCandidateRanker.mlmodelc",
                 isDirectory: true
             )
-        if FileManager.default.fileExists(atPath: downloaded.path) { return downloaded }
-        return bundle.url(
+        return FileManager.default.fileExists(atPath: downloaded.path) ? downloaded : nil
+    }
+
+    public static func modelURL(bundle: Bundle = .main) -> URL? {
+        downloadedModelURL ?? bundledModelURL(bundle: bundle)
+    }
+
+    public static func bundledModelURL(bundle: Bundle = .main) -> URL? {
+        bundle.url(
             forResource: "VibeCandidateRanker",
             withExtension: "mlmodelc",
             subdirectory: "CandidateRanker"
@@ -395,7 +409,7 @@ public enum CandidateRankerFactory {
 }
 
 /// Counts how often the user picked a candidate for a given pinyin prefix. The
-/// key is an opaque identifier, so no readable transcript is written to disk.
+/// legacy keys are Base64, not encryption. Only short selections are recorded.
 final class LocalCandidateStats {
     private let defaults: UserDefaults?
     private let lock = NSLock()
@@ -409,10 +423,12 @@ final class LocalCandidateStats {
         return "prediction.accepted.\(payload)"
     }
 
-    func record(prefix: String, candidate: String) {
+    func adjust(prefix: String, candidate: String, by delta: Int) {
         lock.lock(); defer { lock.unlock() }
         let counterKey = key(prefix: prefix, candidate: candidate)
-        defaults?.set((defaults?.integer(forKey: counterKey) ?? 0) + 1, forKey: counterKey)
+        let next = min(1000, defaults?.integer(forKey: counterKey) ?? 0) + delta
+        if next > 0 { defaults?.set(next, forKey: counterKey) }
+        else { defaults?.removeObject(forKey: counterKey) }
     }
 
     func score(prefix: String, candidate: String) -> Int {

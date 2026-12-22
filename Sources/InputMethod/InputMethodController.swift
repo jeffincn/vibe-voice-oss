@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import NaturalLanguage
 @preconcurrency import InputMethodKit
 import VibeVoiceShared
 import VibeVoicePinyin
@@ -19,7 +20,13 @@ final class InputMethodController: IMKInputController {
     /// up words for adjacent-swap–corrected pinyin without touching composition.
     private let rimeLookup = VibeVoiceRimeEngine()
     private let ranker = CandidateRankerFactory.make()
+    private lazy var privateRanker = CandidateRankerFactory.make(persistLearning: false)
+    private let vocabulary = PersonalVocabulary.shared
+    private var previousChoice = ""
+    private var lastVote: (row: RimeCandidate, context: PredictionContext, previous: String)?
+    private var forcingCommit = false
     private var bridgeTimer: Timer?
+    private let voiceSessionID = UUID()
     private var deliveredRequestID: UUID?
     private var composing = ""
     private var displayed: [RimeCandidate] = []
@@ -30,6 +37,8 @@ final class InputMethodController: IMKInputController {
     private let pageSize = 9
     private var lastPageNumber = 0
     private var documentContext = ""
+    private var writingContext: WritingContext?
+    private lazy var embedding = NLEmbedding.wordEmbedding(for: .simplifiedChinese)
     private var sessionContext = ""
     /// True when librime reports no further engine pages after the current one.
     private var rimeIsLastPage = true
@@ -37,7 +46,7 @@ final class InputMethodController: IMKInputController {
     /// Squirrel tracks the previous modifier mask so flagsChanged can emit
     /// press / release key events for ascii_composer and key_binder.
     private var lastModifiers: NSEvent.ModifierFlags = []
-    /// Last known ascii_mode; flipped transitions play the 中 ↔ EN HUD.
+    /// Last known ascii_mode; flipped transitions play the 中 ↔ 英 HUD.
     private var lastAsciiMode = false
     private var asciiModeInitialized = false
 
@@ -45,10 +54,6 @@ final class InputMethodController: IMKInputController {
         super.init(server: server, delegate: delegate, client: inputClient)
         PinyinLexicon.shared.ensureLoaded()
         ExternalLexicon.shared.ensureLoaded()
-        bridgeTimer = Timer.scheduledTimer(
-            timeInterval: 0.15, target: self, selector: #selector(pollBridge),
-            userInfo: nil, repeats: true
-        )
     }
 
     deinit { bridgeTimer?.invalidate() }
@@ -59,9 +64,10 @@ final class InputMethodController: IMKInputController {
     }
 
     @objc private func pollBridge() {
-        guard let state = bridge.load(), state.status == .ready, state.isFresh(),
-              state.requestID != deliveredRequestID, !state.text.isEmpty else { return }
-        insertCommitted(state.text, client: client())
+        guard let state = bridge.load(), state.canDeliver(to: voiceSessionID),
+              state.requestID != deliveredRequestID, !IsSecureEventInputEnabled(),
+              let target = client() else { return }
+        insertCommitted(state.text, client: target)
         deliveredRequestID = state.requestID
         bridge.markConsumed(state)
     }
@@ -70,6 +76,26 @@ final class InputMethodController: IMKInputController {
 
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let event else { return false }
+        if IsSecureEventInputEnabled() {
+            writingContext = nil
+            sessionContext = ""
+            previousChoice = ""
+            lastVote = nil
+            if !composing.isEmpty { rime?.clear(); clearUI(client: sender) }
+            return false
+        }
+        if event.type == .keyDown {
+            if Int(event.keyCode) == kVK_Delete, let vote = lastVote, vocabulary.enabled {
+                ranker.undo(vote.row, context: vote.context)
+                vocabulary.reject(vote.row.text, previous: vote.previous)
+                sessionContext = ""
+                previousChoice = ""
+            }
+            lastVote = nil
+            if event.modifierFlags.contains(.command) || event.keyCode == kVK_Escape {
+                previousChoice = ""
+            }
+        }
         let modifiers = event.modifierFlags
         let changes = lastModifiers.symmetricDifference(modifiers)
         var handled = false
@@ -231,6 +257,7 @@ final class InputMethodController: IMKInputController {
     ) -> Bool {
         let result = engine.process(keycode: keycode, modifiers: modifiers)
         if let commit = result.commit {
+            previousChoice = ""
             insertCommitted(commit, client: sender)
         }
         return result.handled
@@ -243,7 +270,7 @@ final class InputMethodController: IMKInputController {
         presentModeSwitchIfNeeded(client: sender)
     }
 
-    /// Show the caret-anchored 中 ↔ EN tag animation whenever ascii_mode flips.
+    /// Show the caret-anchored 中 ↔ 英 tag animation whenever ascii_mode flips.
     private func presentModeSwitchIfNeeded(client sender: Any!) {
         guard let rime else { return }
         let now = rime.isAsciiMode
@@ -400,6 +427,7 @@ final class InputMethodController: IMKInputController {
             highlight = 0
             pageStart = 0
             documentContext = ""
+            writingContext = nil
             (sender as? IMKTextInput)?.setMarkedText(
                 "",
                 selectionRange: NSRange(location: 0, length: 0),
@@ -410,10 +438,12 @@ final class InputMethodController: IMKInputController {
         }
         if !wasComposing || pageChanged {
             if !wasComposing {
-                documentContext = PredictionContext.mergeContext(
-                    preceding: Self.precedingText(from: sender),
-                    session: sessionContext
-                )
+                let (before, after) = Self.surroundingText(from: sender)
+                // Document content wins after caret movement. Never splice an
+                // unrelated old session tail onto a new paragraph.
+                let left = before ?? sessionContext
+                documentContext = PredictionContext.boundContext(left)
+                writingContext = WritingContext(before: left, after: after, embedding: embedding)
             }
             highlight = 0
             pageStart = 0
@@ -433,7 +463,8 @@ final class InputMethodController: IMKInputController {
             documentContext: documentContext,
             asciiMode: rime.isAsciiMode
         )
-        let ranked = ranker.rank(PredictionContext(
+        let adaptive = !IsSecureEventInputEnabled() && vocabulary.enabled
+        let ranked = (adaptive ? ranker : privateRanker).rank(PredictionContext(
             preedit: composing,
             committedPrefix: committedPrefix,
             documentContext: documentContext,
@@ -442,6 +473,16 @@ final class InputMethodController: IMKInputController {
         // Pin synthesised reasoning / typo-fix rows at the front so the
         // Core ML scorer cannot bury the one-shot mixed line under Rime crumbs.
         displayed = Self.pinSyntheticCandidates(ranked)
+        if adaptive, !rime.isAsciiMode, snapshot.pageNumber == 0 {
+            // After a partial Rime selection rawInput still includes the
+            // confirmed prefix. Only suggest against the open syllables.
+            let pending = committedPrefix.isEmpty ? rime.rawInput
+                : String(composing.dropFirst(committedPrefix.count)).replacingOccurrences(of: " ", with: "")
+            displayed = vocabulary.suggest(displayed, raw: pending, context: documentContext + committedPrefix)
+        }
+        if snapshot.pageNumber == 0, !rime.isAsciiMode, committedPrefix.isEmpty, let writingContext {
+            displayed = writingContext.resolve(displayed, raw: rime.rawInput)
+        }
         if highlight >= displayed.count {
             highlight = max(displayed.count - 1, 0)
         }
@@ -454,7 +495,7 @@ final class InputMethodController: IMKInputController {
         }
         (sender as? IMKTextInput)?.setMarkedText(
             composing,
-            selectionRange: NSRange(location: composing.count, length: 0),
+            selectionRange: NSRange(location: composing.utf16.count, length: 0),
             replacementRange: NSRange(location: NSNotFound, length: 0)
         )
         showCandidates(client: sender)
@@ -462,49 +503,32 @@ final class InputMethodController: IMKInputController {
 
     private func showCandidates(client sender: Any!) {
         let slice = Array(visibleSlice)
-        let texts = slice.map(\.text)
-        let badges: [CandidateBadge?] = slice.map { candidate in
-            switch candidate.source {
-            case ReasoningCandidate.source:
-                if candidate.comment == "fuzzy" {
-                    return .fuzzyAccent
-                }
-                return .reasoning
-            case PinyinTypoCorrector.typoFixSource:
-                return .typoFix
-            default:
-                return nil
-            }
-        }
-        let rankerStatus: CandidateStatusKind = {
-            switch ranker.status {
-            case .ready:
-                return .coreML
-            case .unavailable:
-                return .rime
-            case .loading:
-                return .loading
-            case .disabled:
-                return .learning
-            }
-        }()
         let selected = max(0, highlight - pageStart)
         let hasPrev = pageStart > 0 || rimePageNumber > 0
         let hasNext = pageStart + pageSize < displayed.count || !rimeIsLastPage
         let anchor = Self.insertionRect(from: sender)
+        // IMK callbacks and NSButton actions both run on the main thread,
+        // but IMKInputController's ObjC overrides lack @MainActor annotations.
+        nonisolated(unsafe) let controller = self
         MainActor.assumeIsolated {
-            guard !texts.isEmpty else {
+            guard !slice.isEmpty else {
                 CandidateBarWindow.shared.hide()
                 return
             }
             CandidateBarWindow.shared.show(
-                candidates: texts,
+                candidates: slice,
                 highlight: selected,
                 anchor: anchor,
-                badges: badges,
-                status: rankerStatus,
                 hasPreviousPage: hasPrev,
-                hasNextPage: hasNext
+                hasNextPage: hasNext,
+                onSelect: { [weak controller] index in
+                    guard let self = controller else { return }
+                    _ = self.commitCandidate(at: self.pageStart + index, client: self.client())
+                },
+                onPage: { [weak controller] delta in
+                    guard let self = controller else { return }
+                    _ = self.changeCandidatePage(by: delta, client: self.client())
+                }
             )
         }
     }
@@ -519,6 +543,7 @@ final class InputMethodController: IMKInputController {
         highlight = 0
         pageStart = 0
         documentContext = ""
+        writingContext = nil
         (sender as? IMKTextInput)?.setMarkedText(
             "",
             selectionRange: NSRange(location: 0, length: 0),
@@ -532,16 +557,31 @@ final class InputMethodController: IMKInputController {
         // librime expectations regardless of the system input source order.
         (sender as? IMKTextInput)?.overrideKeyboard(withKeyboardNamed: "com.apple.keylayout.ABC")
         super.activateServer(sender)
+        // A scheduled timer retains its target. Keep only the active input
+        // client polling; an old controller must never consume a new result.
+        bridgeTimer?.invalidate()
+        bridgeTimer = Timer.scheduledTimer(
+            timeInterval: 0.15, target: self, selector: #selector(pollBridge),
+            userInfo: nil, repeats: true
+        )
     }
 
     override func deactivateServer(_ sender: Any!) {
+        bridgeTimer?.invalidate()
+        bridgeTimer = nil
+        MainActor.assumeIsolated { ModeSwitchHUD.shared.hide() }
         hideCandidates()
         commitComposition(sender)
+        lastVote = nil
+        previousChoice = ""
+        sessionContext = ""
         super.deactivateServer(sender)
     }
 
     /// Squirrel commits the raw input buffer on force-commit (focus loss, etc.).
     override func commitComposition(_ sender: Any!) {
+        forcingCommit = true
+        defer { forcingCommit = false }
         guard let rime else {
             clearUI(client: sender)
             return
@@ -579,12 +619,28 @@ final class InputMethodController: IMKInputController {
         guard displayed.indices.contains(index) else { return false }
         let candidate = displayed[index]
         let committedPrefix = PredictionContext.committedPrefix(fromPreedit: composing)
-        ranker.record(candidate, context: PredictionContext(
-            preedit: composing,
-            committedPrefix: committedPrefix,
-            documentContext: documentContext,
-            candidates: displayed
-        ))
+        let rawBefore = rime?.rawInput ?? ""
+        let pending = String(composing.dropFirst(committedPrefix.count))
+        let vote = PredictionContext(preedit: pending, candidates: [])
+        let previous = (documentContext + committedPrefix).hasSuffix(previousChoice) ? previousChoice : ""
+        func accepted() {
+            guard !forcingCommit, !IsSecureEventInputEnabled(), vocabulary.enabled,
+                  sender is IMKTextInput else { return }
+            ranker.record(candidate, context: vote)
+            vocabulary.accept(candidate.text, code: pending, previous: previous)
+            lastVote = (candidate, vote, previous)
+            previousChoice = candidate.text.count <= 4 ? candidate.text : ""
+        }
+
+        // A personal completion replaces all *pending* keys. Do not segment
+        // a typo as extra syllables or lose an inline prefix already chosen.
+        if candidate.source == PersonalVocabulary.candidateSource || candidate.source == WritingContext.source {
+            accepted()
+            insertCommitted(committedPrefix + candidate.text, client: sender)
+            rime?.clear()
+            clearUI(client: sender)
+            return true
+        }
 
         // Prefer a same-text Rime peer so librime can keep unused syllables
         // after a prefix confirm (合成行没有 engineIndex，直接 clear 会吞掉后半段).
@@ -594,13 +650,13 @@ final class InputMethodController: IMKInputController {
                 && $0.source != ReasoningCandidate.source
         }
         let selectable = rimePeer ?? candidate
-        let rawBefore = rime?.rawInput ?? ""
 
         let isSynthetic = selectable.source == PinyinTypoCorrector.typoFixSource
             || selectable.source == ReasoningCandidate.source
             || selectable.engineIndex < 0
 
         if isSynthetic {
+            accepted()
             return commitTextKeepingRemainder(
                 selectable.text,
                 rawBefore: rawBefore,
@@ -616,6 +672,7 @@ final class InputMethodController: IMKInputController {
             )
         }
         guard let outcome = rime.selectCandidate(selectable.engineIndex) else { return false }
+        accepted()
         let flushedText: String?
         if case .flushed(let text) = outcome {
             insertCommitted(text, client: sender)
@@ -742,8 +799,9 @@ final class InputMethodController: IMKInputController {
         style: MixedOutputStyle = MixedOutputStyle.load()
     ) -> [RimeCandidate] {
         guard !asciiMode else { return engineCandidates }
-        // Ensure dictionaries are warm before the first composition attempt.
-        _ = PinyinLexicon.shared.prepareForUse()
+        // Never spin-wait for the background dictionary parse on a key event.
+        // Rime is usable while the optional composer is warming up.
+        guard PinyinLexicon.shared.isReady else { return engineCandidates }
         ExternalLexicon.shared.ensureLoaded()
         guard let composition = MixedTokenAnalyzer.compose(
             rawInput: rawInput,
@@ -847,20 +905,40 @@ final class InputMethodController: IMKInputController {
         return rect
     }
 
-    private static func precedingText(from sender: Any!) -> String {
-        guard !IsSecureEventInputEnabled(), let client = sender as? IMKTextInput else { return "" }
-        let cursor = client.selectedRange().location
-        guard cursor != NSNotFound, cursor > 0 else { return "" }
-        let length = min(cursor, PredictionContext.contextCharacterLimit)
-        let range = NSRange(location: cursor - length, length: length)
-        return client.attributedSubstring(from: range)?.string ?? ""
+    /// Query once before marking text. IMK returns UTF-16 ranges and may
+    /// decline document access or return NSNotFound for the document length.
+    private static func surroundingText(from sender: Any!) -> (String?, String) {
+        guard !IsSecureEventInputEnabled(), let client = sender as? IMKTextInput else { return (nil, "") }
+        let selection = client.selectedRange()
+        let cursor = selection.location
+        guard cursor >= 0, cursor != NSNotFound else { return (nil, "") }
+        let total = client.length()
+        let knownLength = total >= 0 && total != NSNotFound
+        guard !knownLength || cursor <= total else { return (nil, "") }
+        let n = min(cursor, WritingContext.leftLimit)
+        let before = n == 0 ? "" : client.attributedSubstring(from: NSRange(location: cursor - n, length: n))?.string
+        guard knownLength, selection.length >= 0, selection.length <= total - cursor else { return (before, "") }
+        let start = cursor + selection.length
+        let m = min(total - start, WritingContext.rightLimit)
+        guard m > 0 else { return (before, "") }
+        return (before, client.attributedSubstring(from: NSRange(location: start, length: m))?.string ?? "")
     }
 
     @objc func toggleVoice(_ sender: Any?) {
-        if let state = bridge.load(), state.status == .requested || state.status == .recording {
-            _ = bridge.update(.stopRequested, from: state)
-        } else {
-            _ = bridge.request()
+        if let state = bridge.load(), !state.isExpired() {
+            switch state.status {
+            case .requested, .recording:
+                _ = bridge.update(.stopRequested, from: state)
+                return
+            case .stopRequested, .processing:
+                return
+            default:
+                break
+            }
+        }
+        _ = bridge.request(sessionID: voiceSessionID)
+        if NSRunningApplication.runningApplications(withBundleIdentifier: "app.vibevoice.oss.macos").isEmpty {
+            openMainApp(nil)
         }
     }
 
@@ -871,13 +949,12 @@ final class InputMethodController: IMKInputController {
     @objc func openMainApp(_ sender: Any?) {
         let bundleID = "app.vibevoice.oss.macos"
         let config = NSWorkspace.OpenConfiguration()
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+        config.activates = sender != nil
+        let installed = URL(fileURLWithPath: "/Applications/Vibe Voice OSS.app")
+        if Bundle(url: installed)?.bundleIdentifier == bundleID {
+            NSWorkspace.shared.openApplication(at: installed, configuration: config)
+        } else if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
             NSWorkspace.shared.openApplication(at: url, configuration: config)
-            return
-        }
-        let fallback = URL(fileURLWithPath: "/Applications/Vibe Voice OSS.app")
-        if FileManager.default.fileExists(atPath: fallback.path) {
-            NSWorkspace.shared.openApplication(at: fallback, configuration: config)
         }
     }
 
@@ -899,16 +976,25 @@ final class InputMethodController: IMKInputController {
         NSWorkspace.shared.open(url)
     }
 
-    @objc func showAbout(_ sender: Any?) {
+    @MainActor @objc func showAbout(_ sender: Any?) {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
             ?? "?"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
         let chinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true
         let alert = NSAlert()
-        alert.messageText = "灵翰"
+        alert.icon = NSApplication.shared.applicationIconImage
+        alert.messageText = chinese ? "灵翰" : "Linghan"
+        let engine: String
+        if rime == nil {
+            engine = chinese ? "拼音引擎不可用" : "Pinyin unavailable"
+        } else if case .ready = ranker.status {
+            engine = chinese ? "拼音 · Core ML 候选排序" : "Pinyin · Core ML ranking"
+        } else {
+            engine = chinese ? "拼音 · 本地词频排序" : "Pinyin · Local ranking"
+        }
         alert.informativeText = chinese
-            ? "版本 \(version)（\(build)）\nVibe Voice OSS 拼音输入法\n支持中英混输、智能组句与语音输入。"
-            : "Version \(version) (\(build))\nPinyin input method for Vibe Voice OSS.\nMixed Chinese/English, smart phrases, and voice input."
+            ? "版本 \(version)（\(build)）\n\(engine)\n支持中英混输、智能组句与语音输入。"
+            : "Version \(version) (\(build))\n\(engine)\nMixed Chinese/English, smart phrases, and voice input."
         alert.alertStyle = .informational
         alert.addButton(withTitle: chinese ? "好" : "OK")
         alert.runModal()
@@ -916,39 +1002,18 @@ final class InputMethodController: IMKInputController {
 
     override func menu() -> NSMenu! {
         let chinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true
-        let menu = NSMenu(title: "灵翰")
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            ?? "?"
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
-
+        let menu = NSMenu(title: chinese ? "灵翰" : "Linghan")
         func item(_ title: String, _ action: Selector) -> NSMenuItem {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
             item.target = self
             return item
         }
 
-        let versionItem = NSMenuItem(
-            title: chinese ? "灵翰 \(version)（Build \(build)）" : "LingHan \(version) (Build \(build))",
-            action: nil,
-            keyEquivalent: ""
-        )
-        versionItem.isEnabled = false
-        menu.addItem(versionItem)
-        let engineItem = NSMenuItem(
-            title: chinese
-                ? "拼音引擎：\(rime == nil ? "加载失败" : "已加载")"
-                : "Pinyin engine: \(rime == nil ? "failed" : "loaded")",
-            action: nil,
-            keyEquivalent: ""
-        )
-        engineItem.isEnabled = false
-        menu.addItem(engineItem)
-        menu.addItem(.separator())
         menu.addItem(item(chinese ? "语音输入" : "Voice Input", #selector(toggleVoice(_:))))
         menu.addItem(.separator())
         menu.addItem(item(chinese ? "快捷键说明…" : "Keyboard Shortcuts…", #selector(showHelp(_:))))
         menu.addItem(item(
-            chinese ? "打开 Vibe Voice OSS 主程序…" : "Open Vibe Voice OSS…",
+            chinese ? "打开灵翰…" : "Open Linghan…",
             #selector(openMainApp(_:))
         ))
         menu.addItem(item(chinese ? "日志…" : "Logs…", #selector(openLogsFolder(_:))))
@@ -958,7 +1023,7 @@ final class InputMethodController: IMKInputController {
             chinese ? "使用说明（GitHub）…" : "Documentation (GitHub)…",
             #selector(openDocumentation(_:))
         ))
-        menu.addItem(item(chinese ? "关于灵翰" : "About LingHan", #selector(showAbout(_:))))
+        menu.addItem(item(chinese ? "关于灵翰" : "About Linghan", #selector(showAbout(_:))))
         return menu
     }
 }

@@ -58,6 +58,19 @@ struct CandidateRankerTests {
             == ["你好", "拟好"])
     }
 
+    @Test func incompleteLocalUpdateDoesNotDisableBundledInference() throws {
+        let update = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).mlmodelc")
+        try FileManager.default.createDirectory(at: update, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: update) }
+        let ranker = CandidateRankerFactory.make(
+            fallback: PassthroughCandidateRanker(persistLearning: false),
+            override: update, bundled: Self.bundledModelURL
+        )
+        let page = ranker.rank(PredictionContext(preedit: "nihao", candidates: Self.nihao))
+        #expect((ranker as? CoreMLCandidateRanker)?.lastInferenceUsed == true)
+        #expect(page.sorted { $0.engineIndex < $1.engineIndex } == Self.nihao)
+    }
+
     @Test func bundledModelLoadsAndRunsInference() {
         let ranker = CoreMLCandidateRanker(
             fallback: PassthroughCandidateRanker(defaults: Self.isolatedDefaults()),
@@ -125,6 +138,23 @@ struct CandidateRankerTests {
         ))
         #expect(ranker.lastInferenceUsed)
         #expect(ranked.first?.text == "出差")
+    }
+
+    @Test func confirmedChoiceAndUndoWorkWithActiveCoreML() {
+        let ranker = CoreMLCandidateRanker(
+            fallback: PassthroughCandidateRanker(defaults: Self.isolatedDefaults()),
+            modelURL: Self.bundledModelURL
+        )
+        let context = PredictionContext(preedit: "方案hao", committedPrefix: "方案", candidates: [
+            RimeCandidate(text: "好"), RimeCandidate(text: "号", engineIndex: 1)
+        ])
+        let initial = ranker.rank(context)
+        let chosen = initial[1]
+        ranker.record(chosen, context: context)
+        #expect(ranker.rank(context).first == chosen)
+        #expect(ranker.lastInferenceUsed)
+        ranker.undo(chosen, context: context)
+        #expect(ranker.rank(context) == initial)
     }
 
     @Test func committedPrefixIsExtractedFromPartialPreedit() {

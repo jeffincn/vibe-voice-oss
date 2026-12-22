@@ -66,9 +66,9 @@ void *vv_rime_create(const char *shared_data_dir, const char *user_data_dir,
     RIME_STRUCT(RimeTraits, traits);
     traits.shared_data_dir = shared_data_dir;
     traits.user_data_dir = user_data_dir;
-    traits.distribution_name = "Vibe Voice";
+    traits.distribution_name = "Linghan";
     traits.distribution_code_name = "vibe_voice";
-    traits.distribution_version = "0.8.0";
+    traits.distribution_version = "0.9.0";
     traits.app_name = "rime.vibevoice";
     traits.modules = modules;
     traits.staging_dir = staging_dir;
@@ -95,6 +95,18 @@ void *vv_rime_create(const char *shared_data_dir, const char *user_data_dir,
         if (api->start_maintenance && api->start_maintenance(full_check)
             && api->join_maintenance_thread) {
             api->join_maintenance_thread();
+        }
+        /* Rime deploys only each schema's primary dictionary. Build the
+           auxiliary tables in the same user staging area, including on a
+           fresh pkg install where no Homebrew rime_deployer is available.
+           deploy_schema checks the dictionary checksum before rebuilding. */
+        const char *helpers[] = {"vibe_phrases_compile", "vibe_emoji_compile"};
+        for (size_t i = 0; api->deploy_schema && i < sizeof helpers / sizeof *helpers; ++i) {
+            char schema[4096];
+            int n = snprintf(schema, sizeof schema, "%s/%s.schema.yaml", shared_data_dir, helpers[i]);
+            if (n > 0 && (size_t)n < sizeof schema && access(schema, R_OK) == 0) {
+                api->deploy_schema(schema);
+            }
         }
         vv_runtime_initialized = 1;
     }

@@ -24,10 +24,10 @@ final class VibeVoiceRimeEngine {
     private var handle: UnsafeMutableRawPointer?
     private let bufferSize = 16 * 1024
 
-    init?() {
+    init?(dataDirectory: URL? = nil) {
         guard vv_rime_available() != 0,
               let shared = Bundle.main.url(forResource: "RimeData", withExtension: nil) else { return nil }
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let base = dataDirectory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("VibeVoiceOSS/Rime", isDirectory: true)
         let user = base.appendingPathComponent("User", isDirectory: true)
         let staging = base.appendingPathComponent("Build", isDirectory: true)

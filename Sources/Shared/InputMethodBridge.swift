@@ -25,7 +25,11 @@ public struct InputMethodVoiceState: Codable, Equatable, Sendable {
     }
 
     public func isFresh(now: Date = Date()) -> Bool {
-        status == .ready && now.timeIntervalSince(updatedAt) < 300
+        status == .ready && (0..<300).contains(now.timeIntervalSince(updatedAt))
+    }
+
+    public func canDeliver(to session: UUID, now: Date = Date()) -> Bool {
+        sessionID == session && isFresh(now: now) && !text.isEmpty
     }
 
     public func isExpired(now: Date = Date()) -> Bool {
@@ -78,7 +82,9 @@ public final class InputMethodBridgeStore: @unchecked Sendable {
         var next = state; next.status = status; if let text { next.text = text }; next.message = message; next.updatedAt = Date(); _ = write(next); return next
     }
 
-    public func markConsumed(_ state: InputMethodVoiceState) { _ = update(.consumed, from: state) }
+    public func markConsumed(_ state: InputMethodVoiceState) {
+        _ = update(.consumed, from: state, text: "")
+    }
 
     @discardableResult public func recoverInterruptedWork(now: Date = Date()) -> InputMethodVoiceState? {
         guard let state = load(), state.isExpired(now: now),

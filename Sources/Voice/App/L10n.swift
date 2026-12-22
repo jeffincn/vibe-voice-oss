@@ -41,6 +41,7 @@ enum L10n {
         case stageTimingHelp
         case tokenUsage
         case tokenUsageHelp
+        case voiceAppName
         case quitApp
         case windowStageTiming
         case windowTokenUsage
@@ -162,6 +163,10 @@ enum L10n {
         case mixedOutputOriginal
         case fuzzyPinyin
         case fuzzyPinyinCaption
+        case personalLearning
+        case personalLearningCaption
+        case clearPersonal
+        case clearedPersonal
         case importProjectVocabulary
         case importProjectVocabularyCaption
         case importProjectVocabularyDone
@@ -474,7 +479,8 @@ enum L10n {
         .stageTimingHelp: "查看各阶段耗时，并可导出 CSV / HTML",
         .tokenUsage: "Token 用量",
         .tokenUsageHelp: "查看语音转写与 LLM 后处理接口返回的实际 Usage",
-        .quitApp: "退出 Vibe Voice OSS",
+        .voiceAppName: "灵翰",
+        .quitApp: "退出灵翰",
         .windowStageTiming: "阶段耗时报告",
         .windowTokenUsage: "Token 用量统计",
 
@@ -587,6 +593,10 @@ enum L10n {
         .mixedOutputOriginal: "保持混排原样",
         .fuzzyPinyin: "模糊拼音（可选）",
         .fuzzyPinyinCaption: "默认关闭，按标准拼音区分平翘舌。开启后仅容错 n/l 与前后鼻音（in/ing 等），不会再混淆 z/zh、c/ch、s/sh。",
+        .personalLearning: "拼音与语音共同学习",
+        .personalLearningCaption: "在本机记住选词和听写中的常用中文词组，用于拼音联想和本地语音识别。清除时保留 Rime 词库和手动词表。",
+        .clearPersonal: "清除共同学习记录",
+        .clearedPersonal: "已清除共同学习记录。",
         .importProjectVocabulary: "导入当前仓库词汇",
         .importProjectVocabularyCaption: "从本机打开的 git 仓库抽取类名、函数名和分支名，写入共享纠正词库（带「来源」标记），同时服务拼音选词与语音 ASR/整理纠错。可手工编辑 TSV 的 aliases 列补充误辨。",
         .importProjectVocabularyDone: "已导入 %@ 条项目词汇（来源：项目导入）",
@@ -752,12 +762,12 @@ enum L10n {
         .enableLLMInSettings: "请先在翻译与整理中启用并配置 LLM API 模式",
         .reformatPasteFailed: "整理成功，但无法写入当前输入框",
         .reformatPasteFailedDetail: "整理结果已复制，可按 ⌘V 粘贴。%@",
-        .launchAtLoginNeedAllow: "需要在系统设置的登录项中允许 Vibe Voice OSS。",
+        .launchAtLoginNeedAllow: "需要在系统设置的登录项中允许灵翰。",
         .launchAtLoginOn: "已启用",
         .launchAtLoginOff: "已关闭",
         .launchAtLoginFailed: "设置失败：%@",
         .accessibilityGranted: "已获得自动写入权限。",
-        .pastePermissionHelp: "自动粘贴需要辅助功能权限。请开启 Vibe Voice OSS；如果已开启但仍无效，请移除旧条目，重新添加“应用程序”中的 Vibe Voice OSS.app。",
+        .pastePermissionHelp: "自动粘贴需要辅助功能权限。请开启灵翰；如果已开启但仍无效，请移除旧条目，重新添加“应用程序”中的 Linghan。",
         .openAccessibilitySettings: "打开辅助功能设置",
         .errPasteTargetUnavailable: "无法切回录音时的应用。",
         .structuredPrefix: "结构化：%@",
@@ -772,7 +782,7 @@ enum L10n {
         .shortcutTaken: "已被占用",
         .shortcutsUnavailableDetail: "标记为「已被占用」的快捷键已被其他应用注册，按下不会有任何反应。退出占用它的应用（常见于 Raycast、Alfred、输入法等），然后重新打开设置即可重新注册。",
         .errInsecureEndpoint: "为保护 API Key，远程明文 HTTP 接口不可用；请改用 HTTPS，或仅在本机回环地址使用 HTTP。",
-        .errMicrophoneDenied: "没有麦克风权限，请在系统设置中允许 Vibe Voice OSS 使用麦克风。",
+        .errMicrophoneDenied: "没有麦克风权限，请在系统设置中允许灵翰使用麦克风。",
         .errDeviceUnavailable: "找不到录音设备“%@”。请确认它仍然连接，或在设置中重新选择。",
         .errDeviceCannotSelect: "无法使用录音设备“%@”（Core Audio %d）。",
         .errNoSamples: "没有录到有效音频。",
@@ -846,7 +856,8 @@ enum L10n {
         .stageTimingHelp: "Inspect stage timings; export CSV / HTML",
         .tokenUsage: "Token usage",
         .tokenUsageHelp: "Usage reported by ASR and LLM APIs",
-        .quitApp: "Quit Vibe Voice OSS",
+        .voiceAppName: "Linghan",
+        .quitApp: "Quit Linghan",
         .windowStageTiming: "Stage Timing Report",
         .windowTokenUsage: "Token Usage",
 
@@ -959,6 +970,10 @@ enum L10n {
         .mixedOutputOriginal: "Keep mixed style",
         .fuzzyPinyin: "Fuzzy pinyin (optional)",
         .fuzzyPinyinCaption: "Off by default — standard Hanyu Pinyin keeps z/zh, c/ch, s/sh distinct. When on, only n/l and nasal finals (in/ing…) are tolerated.",
+        .personalLearning: "Learn from Pinyin and dictation",
+        .personalLearningCaption: "Remember Chinese terms on this Mac for Pinyin suggestions and on-device speech recognition. Clearing these preferences keeps Rime and manual dictionaries.",
+        .clearPersonal: "Clear shared learning history",
+        .clearedPersonal: "Shared learning history cleared.",
         .importProjectVocabulary: "Import project vocabulary",
         .importProjectVocabularyCaption: "Scan the open git repository for class, function, and branch names into the shared correction lexicon (with a source tag) for both pinyin and voice ASR/cleanup. Edit the TSV aliases column to add misrecognition variants.",
         .importProjectVocabularyDone: "Imported %@ project terms (source: project)",
@@ -1124,12 +1139,12 @@ enum L10n {
         .enableLLMInSettings: "Enable and configure LLM API mode under Translate & format first",
         .reformatPasteFailed: "Formatted, but couldn’t insert into the focused field",
         .reformatPasteFailedDetail: "Formatted text copied. Press ⌘V to paste. %@",
-        .launchAtLoginNeedAllow: "Allow Vibe Voice OSS in Login Items in System Settings.",
+        .launchAtLoginNeedAllow: "Allow Linghan in Login Items in System Settings.",
         .launchAtLoginOn: "On",
         .launchAtLoginOff: "Off",
         .launchAtLoginFailed: "Couldn’t update setting: %@",
         .accessibilityGranted: "Automatic text insertion is authorized.",
-        .pastePermissionHelp: "Enable Vibe Voice OSS in Accessibility. If it’s already enabled but paste still fails, remove the old entry and add Vibe Voice OSS.app from Applications.",
+        .pastePermissionHelp: "Enable Linghan in Accessibility. If it’s already enabled but paste still fails, remove the old entry and add Linghan from Applications.",
         .openAccessibilitySettings: "Open Accessibility settings",
         .errPasteTargetUnavailable: "Couldn’t switch back to the recording target.",
         .structuredPrefix: "Structured: %@",
@@ -1144,7 +1159,7 @@ enum L10n {
         .shortcutTaken: "taken",
         .shortcutsUnavailableDetail: "The shortcuts marked \"taken\" are already registered by another application, so pressing them does nothing. Quit whatever holds them (Raycast, Alfred and input methods are the usual culprits), then reopen Settings to register them again.",
         .errInsecureEndpoint: "Remote clear-text HTTP endpoints are refused so the API key is not sent in the open. Use HTTPS, or keep HTTP for loopback addresses only.",
-        .errMicrophoneDenied: "No microphone permission. Allow Vibe Voice OSS to use the microphone in System Settings.",
+        .errMicrophoneDenied: "No microphone permission. Allow Linghan to use the microphone in System Settings.",
         .errDeviceUnavailable: "Input device “%@” is gone. Check that it is still connected, or pick another one in Settings.",
         .errDeviceCannotSelect: "Couldn’t use input device “%@” (Core Audio %d).",
         .errNoSamples: "No usable audio was recorded.",
@@ -1217,7 +1232,8 @@ enum L10n {
         .stageTimingHelp: "各工程の時間を確認し、CSV / HTML に書き出します",
         .tokenUsage: "Token 使用量",
         .tokenUsageHelp: "ASR と LLM API が返した使用量を確認します",
-        .quitApp: "Vibe Voice OSS を終了",
+        .voiceAppName: "Linghan",
+        .quitApp: "Linghan を終了",
         .windowStageTiming: "処理時間レポート",
         .windowTokenUsage: "Token 使用量",
         .phaseIdle: "ショートカットで開始し、もう一度押して停止",
@@ -1322,6 +1338,10 @@ enum L10n {
         .mixedOutputOriginal: "混在スタイルを維持",
         .fuzzyPinyin: "曖昧拼音（任意）",
         .fuzzyPinyinCaption: "既定はオフ。標準拼音どおり平舌/翹舌を区別します。オン時も n/l と前後鼻音のみで、z/zh・c/ch・s/sh は混ぜません。",
+        .personalLearning: "拼音と音声の共通学習",
+        .personalLearningCaption: "中国語の語句をこの Mac に保存し、拼音の候補と端末内の音声認識に使います。消去しても Rime 辞書と手動の辞書は残ります。",
+        .clearPersonal: "共通の学習履歴を消去",
+        .clearedPersonal: "共通の学習履歴を消去しました。",
         .importProjectVocabulary: "プロジェクト語彙を取り込む",
         .importProjectVocabularyCaption: "開いている git リポジトリからクラス名、関数名、ブランチ名を共有訂正語彙（出典付き）へ書き込み、拼音と音声 ASR/整理の両方で使います。TSV の aliases 列で誤認識を追加できます。",
         .importProjectVocabularyDone: "%@ 件のプロジェクト語彙を取り込みました（出典：プロジェクト）",
@@ -1406,12 +1426,12 @@ enum L10n {
         .enableLLMInSettings: "先に「翻訳と整理」で LLM API を有効にして設定してください",
         .reformatPasteFailed: "整理しましたが、フォーカス中の入力欄へ挿入できませんでした",
         .reformatPasteFailedDetail: "整理結果をコピーしました。⌘V で貼り付けてください。%@",
-        .launchAtLoginNeedAllow: "システム設定のログイン項目で Vibe Voice OSS を許可してください。",
+        .launchAtLoginNeedAllow: "システム設定のログイン項目で Linghan を許可してください。",
         .launchAtLoginOn: "オン",
         .launchAtLoginOff: "オフ",
         .launchAtLoginFailed: "設定を更新できませんでした：%@",
         .accessibilityGranted: "自動入力が許可されています。",
-        .pastePermissionHelp: "アクセシビリティで Vibe Voice OSS を許可してください。許可済みでも貼り付けられない場合は、古い項目を削除し、「アプリケーション」から Vibe Voice OSS.app を追加し直してください。",
+        .pastePermissionHelp: "アクセシビリティで Linghan を許可してください。許可済みでも貼り付けられない場合は、古い項目を削除し、「アプリケーション」から Linghan を追加し直してください。",
         .openAccessibilitySettings: "アクセシビリティ設定を開く",
         .errPasteTargetUnavailable: "録音開始時のアプリに戻れませんでした。",
         .structuredPrefix: "構造化：%@",
@@ -1504,7 +1524,7 @@ enum L10n {
         .shortcutTaken: "使用中",
         .shortcutsUnavailableDetail: "「使用中」と表示されたショートカットは他のアプリがすでに登録しているため、押しても何も起きません。占有しているアプリ（Raycast、Alfred、入力メソッドなど）を終了してから設定を開き直すと再登録されます。",
         .errInsecureEndpoint: "API キーを平文で送らないため、リモートの平文 HTTP エンドポイントは使用できません。HTTPS を使うか、HTTP はループバックアドレスに限定してください。",
-        .errMicrophoneDenied: "マイクの権限がありません。システム設定で Vibe Voice OSS のマイク使用を許可してください。",
+        .errMicrophoneDenied: "マイクの権限がありません。システム設定で Linghan のマイク使用を許可してください。",
         .errDeviceUnavailable: "録音デバイス「%@」が見つかりません。接続を確認するか、設定で選び直してください。",
         .errDeviceCannotSelect: "録音デバイス「%@」を使用できません（Core Audio %d）。",
         .errNoSamples: "有効な音声が録音されませんでした。",

@@ -3,7 +3,7 @@
 # Simplified-to-Traditional conversion pipeline.
 schema:
   schema_id: vibe_pinyin_trad_pinyin
-  name: Vibe 繁體拼音
+  name: 靈翰繁體拼音
   version: "0.7.0"
   author: [Vibe Voice OSS contributors]
 switches:

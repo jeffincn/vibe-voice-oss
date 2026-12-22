@@ -1,4 +1,4 @@
-# Helper schema used only by rime_deployer to compile vibe_emoji.table.bin.
+# Helper schema used by librime to compile vibe_emoji.table.bin.
 # See vibe_phrases_compile.schema.yaml for rationale.
 schema:
   schema_id: vibe_emoji_compile

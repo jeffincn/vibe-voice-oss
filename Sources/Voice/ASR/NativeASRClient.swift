@@ -1,5 +1,8 @@
 import Foundation
 import ArgmaxOSS
+import Carbon
+import VibeVoicePinyin
+import VibeVoiceShared
 import MLXASR
 import WhisperKit
 
@@ -36,6 +39,16 @@ actor NativeASRClient {
     private var preparationKey = ""
     private var preparationID = UUID()
 
+    // Keep personal terms out of TranscriptionConfiguration: it is also
+    // serialized by API clients and can be reused for connection tests.
+    private func recognitionPrompt(_ configuration: TranscriptionConfiguration) -> String {
+        let base = configuration.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard configuration.backend == .integrated, !IsSecureEventInputEnabled() else { return base }
+        return SharedCorrectionLexicon.mergingASRPrompt(
+            base, terms: PersonalVocabulary.shared.recognitionHints()
+        )
+    }
+
     func transcribe(wav: Data, configuration: TranscriptionConfiguration) async throws -> String {
         let audioURL = try writeJobWAV(wav)
         defer { try? FileManager.default.removeItem(at: audioURL.deletingLastPathComponent()) }
@@ -59,7 +72,7 @@ actor NativeASRClient {
             throw TranscriptionError.localRuntime("样本转写仅支持 Qwen3-ASR。")
         }
         let stt = try await loadQwen(configuration: configuration)
-        let prompt = configuration.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prompt = recognitionPrompt(configuration)
         let prior = priorContext?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let context: String?
         if prompt.isEmpty, prior.isEmpty {
@@ -299,7 +312,7 @@ actor NativeASRClient {
         let result = try await stt.transcribe(
             file: audioURL,
             language: qwenLanguage(configuration.language),
-            context: configuration.prompt.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            context: recognitionPrompt(configuration).nilIfEmpty
         )
         let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw TranscriptionError.emptyText }
@@ -317,7 +330,7 @@ actor NativeASRClient {
         var options = whisperDecodingOptions(configuration)
 
         // Encode recognition hints into prompt tokens for word biasing.
-        let promptText = configuration.prompt
+        let promptText = recognitionPrompt(configuration)
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }

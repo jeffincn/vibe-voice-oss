@@ -1,4 +1,4 @@
-# Helper schema used only by rime_deployer to compile vibe_phrases.table.bin.
+# Helper schema used by librime to compile vibe_phrases.table.bin.
 # librime's schema deployer only compiles the main translator's dictionary;
 # table_translator dictionaries with explicit codes are skipped unless they
 # appear as a schema's primary translator.

@@ -74,4 +74,4 @@ fi
 rm -f "$MARKER"
 echo "==> Contents of $MODEL_DIR:"
 ls -la "$MODEL_DIR"
-echo "Done. Restart Vibe Voice OSS to pick up the model."
+echo "Done. Restart Linghan to pick up the model."

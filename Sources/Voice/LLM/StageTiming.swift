@@ -328,7 +328,7 @@ enum StageTimingExport {
         <html lang="\(L10n.language.locale.identifier)">
         <head>
           <meta charset="utf-8"/>
-          <title>Vibe Voice OSS \(htmlEscape(L10n.t(.timingHeader)))</title>
+          <title>\(L10n.t(.voiceAppName)) \(htmlEscape(L10n.t(.timingHeader)))</title>
           <style>
             :root { color-scheme: light dark; }
             body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 32px; line-height: 1.45; }
@@ -344,7 +344,7 @@ enum StageTimingExport {
           </style>
         </head>
         <body>
-          <h1>Vibe Voice OSS \(htmlEscape(L10n.t(.timingHeader)))</h1>
+          <h1>\(L10n.t(.voiceAppName)) \(htmlEscape(L10n.t(.timingHeader)))</h1>
           <p class="meta">\(htmlEscape(L10n.t(.timingHTMLGenerated, generated, sessions.count.formatted())))</p>
           \(rows.isEmpty ? "<p class=\"muted\">\(htmlEscape(L10n.t(.timingHTMLNoRecords)))</p>" : rows)
         </body>

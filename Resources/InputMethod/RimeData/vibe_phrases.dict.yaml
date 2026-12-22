@@ -1,10 +1,11 @@
 # Vibe Voice phrase shortcuts: text, pinyin trigger, frequency.
 ---
 name: vibe_phrases
-version: "0.7.0"
+version: "0.9.0"
 sort: by_weight
 columns: [text, code, weight]
 ...
+灵翰	linghan	1200
 收到，辛苦了！	shoudao	900
 收到，马上办！	shoudao	850
 收到，请稍等。	shoudao	800

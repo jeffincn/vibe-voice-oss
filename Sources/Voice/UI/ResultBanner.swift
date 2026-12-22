@@ -121,7 +121,7 @@ private struct ResultBannerView: View {
                 appIcon
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .firstTextBaseline) {
-                        Text("Vibe Voice OSS")
+                        Text(L10n.t(.voiceAppName))
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(.primary)
                         Spacer(minLength: 8)

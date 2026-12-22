@@ -1,0 +1,5 @@
+"CFBundleName" = "灵翰";
+"CFBundleDisplayName" = "灵翰";
+"NSAppleEventsUsageDescription" = "灵翰需要控制其他应用的权限，以便在无法直接写入输入框时，通过模拟粘贴把识别结果送入当前应用。";
+"NSDocumentsFolderUsageDescription" = "灵翰会在「文稿」文件夹下存放本地语音识别模型与 VAD 模型。";
+"NSMicrophoneUsageDescription" = "灵翰使用麦克风录音，在本机识别或通过你配置的转写服务识别。";

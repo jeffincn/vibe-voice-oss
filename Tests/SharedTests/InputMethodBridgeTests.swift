@@ -14,6 +14,13 @@ struct InputMethodBridgeTests {
         let ready = store.update(.ready, from: loaded, text: "你好")
         #expect(store.load()?.isFresh() == true)
         #expect(ready.text == "你好")
+        #expect(ready.canDeliver(to: requested.sessionID))
+        #expect(!ready.canDeliver(to: UUID()))
+        #expect(!ready.canDeliver(to: requested.sessionID, now: ready.updatedAt.addingTimeInterval(300)))
+        store.markConsumed(ready)
+        let consumed = try #require(store.load())
+        #expect(!consumed.canDeliver(to: requested.sessionID))
+        #expect(consumed.text.isEmpty)
         let permissions = try FileManager.default.attributesOfItem(atPath: directory.path)[.posixPermissions] as? NSNumber
         #expect(permissions?.intValue == 0o700)
     }
