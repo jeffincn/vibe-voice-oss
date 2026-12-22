@@ -31,14 +31,9 @@ final class TargetLanguageTests: XCTestCase {
         }
     }
 
-    func testJapaneseUsesNaturalLanguageHintAndModelFloor() {
+    func testJapaneseUsesNaturalLanguageHintWithoutModelVersionFloor() {
         let language = TargetLanguage.resolve(id: "ja")
-        XCTAssertEqual(language.minimumModelVersion, 5.6)
         XCTAssertTrue(language.styleHint.contains("native Japanese editor"))
-        XCTAssertTrue(TranslationClient.supportsJapaneseNaturalTranslation(model: "gpt-5.6"))
-        XCTAssertTrue(TranslationClient.supportsJapaneseNaturalTranslation(model: "model-v6"))
-        XCTAssertFalse(TranslationClient.supportsJapaneseNaturalTranslation(model: "gpt-5.5"))
-        XCTAssertFalse(TranslationClient.supportsJapaneseNaturalTranslation(model: "Qwen3.5-35B"))
     }
 
     func testTaiwaneseHokkienIsRetired() {

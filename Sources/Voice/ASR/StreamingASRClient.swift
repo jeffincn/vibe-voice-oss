@@ -4,7 +4,7 @@ import Foundation
 /// Used when AppState already holds the WAV and calls TranscriptionClient directly.
 struct NullPCMStreamingClient: StreamingASRClient {
     func appendPCM(_ frame: Data) async throws {}
-    func finish() async throws -> String {
+    func finish(finalWAV: Data?) async throws -> String {
         throw TranscriptionError.invalidResponse
     }
     func cancel() async {}
@@ -66,7 +66,8 @@ actor WebSocketStreamingASRClient: StreamingASRClient {
         try await sendJSON(["type": "audio", "pcm16_b64": b64])
     }
 
-    func finish() async throws -> String {
+    /// The server owns the transcript here, so `finalWAV` has nowhere to go.
+    func finish(finalWAV: Data?) async throws -> String {
         if let finalText { return finalText }
         // Storing a second continuation would strand the first one, leaving that
         // caller suspended forever.
@@ -203,80 +204,93 @@ actor WebSocketStreamingASRClient: StreamingASRClient {
     }
 }
 
-/// Pseudo-Streaming with commit + live tail:
-/// - `stable` grows from older audio segments (won't flicker away)
-/// - `partial` is only the still-open trailing window (revisable as you speak)
+/// Pseudo-Streaming for models that only transcribe a finished clip.
+///
+/// Every pass re-decodes the whole open region — all audio since the last commit — so a
+/// caption is always one self-consistent hypothesis of everything said so far. The
+/// earlier design decoded only the trailing 2.8 s and committed 2 s slices as it went,
+/// which fed sentence-level models fragments they cannot punctuate or spell in context:
+/// captions came out chopped and duplicated ("心正好奇怪，我。的语音输入现在正在。"),
+/// and one commit returning empty text pinned `committedBytes`, so the caption stopped
+/// growing while the recording kept running.
+///
+/// Commits still exist, but only to keep the decode from growing without bound on a long
+/// dictation, and they cut at the quietest point available so a word is not split.
 actor OverlappingWindowStreamingASRClient: StreamingASRClient {
     private let client: TranscriptionClient
     private let configuration: TranscriptionConfiguration
     private let onEvent: StreamingASRPartialHandler
 
     private let bytesPerSecond = 16_000 * 2
-    /// How often we wake up to mark audio dirty.
-    private let pollNanoseconds: UInt64
-    /// Max uncommitted live audio kept for revisable recognition.
-    private let liveWindowBytes: Int
-    /// Leave this much audio in the live region when committing.
-    private let liveKeepBytes: Int
+    /// Shortest gap between caption refreshes.
+    private let minInterval: Duration
+    /// Commit the head once the open region grows past this.
+    private let maxOpenBytes: Int
+    /// Audio left open after a commit, so the live hypothesis keeps some context.
+    private let keepBytes: Int
+    /// Shortest clip worth decoding: anything less rarely yields a usable word.
+    private var minPassBytes: Int { bytesPerSecond * 40 / 100 }
+    /// Hard memory ceiling (~10 min); the final transcript uses the recorder's WAV.
+    private var maxBufferBytes: Int { bytesPerSecond * 600 }
+    /// Upper bound on the pacing gap, so a long decode still refreshes regularly.
+    private static let maxInterval: Duration = .seconds(2)
 
-    private var pcm16: Data = Data()
+    private var pcm16 = Data()
     private var committedBytes = 0
-    private var tickTask: Task<Void, Never>?
-    private var cancelled = false
-    private var inflight = false
-    private var dirty = false
-    private var latestLive = ""
+    private var loopTask: Task<Void, Never>?
+    private var stopped = false
+    private var appendedFrames = 0
+    private var framesAtLastPass = 0
+    private var passIndex = 0
 
     init(
         client: TranscriptionClient = TranscriptionClient(),
         configuration: TranscriptionConfiguration,
-        liveWindowSeconds: Double = 2.8,
-        liveKeepSeconds: Double = 1.1,
-        pollMs: UInt64 = 280,
+        maxOpenSeconds: Double = 45,
+        keepSeconds: Double = 8,
+        minIntervalMs: UInt64 = 250,
         onEvent: @escaping StreamingASRPartialHandler
     ) {
         self.client = client
         self.configuration = configuration
-        self.liveWindowBytes = Int(liveWindowSeconds * Double(16_000 * 2))
-        self.liveKeepBytes = Int(liveKeepSeconds * Double(16_000 * 2))
-        self.pollNanoseconds = pollMs * 1_000_000
+        self.maxOpenBytes = Int(maxOpenSeconds * Double(16_000 * 2))
+        self.keepBytes = Int(keepSeconds * Double(16_000 * 2))
+        self.minInterval = .milliseconds(minIntervalMs)
         self.onEvent = onEvent
     }
 
     func start() {
-        cancelled = false
+        stopped = false
         committedBytes = 0
-        latestLive = ""
-        dirty = false
-        tickTask?.cancel()
-        tickTask = Task { await self.tickLoop() }
+        pcm16.removeAll(keepingCapacity: true)
+        loopTask?.cancel()
+        loopTask = Task { await self.captionLoop() }
     }
 
     func appendPCM(_ frame: Data) async throws {
-        guard !cancelled else { return }
+        guard !stopped else { return }
+        appendedFrames += 1
         pcm16.append(frame)
-        // Bound memory (~45 s).
         // Important: do NOT use removeFirst(_:) here — it leaves Data.startIndex ≠ 0,
         // and later 0-based subdata(in:) traps (SIGTRAP) once the buffer has wrapped.
-        let maxBytes = bytesPerSecond * 45
-        if pcm16.count > maxBytes {
-            let drop = pcm16.count - maxBytes
-            pcm16 = Data(pcm16.suffix(maxBytes))
+        if pcm16.count > maxBufferBytes {
+            let drop = pcm16.count - maxBufferBytes
+            pcm16 = Data(pcm16.suffix(maxBufferBytes))
             committedBytes = max(0, committedBytes - drop)
         }
-        dirty = true
-        // Decode on the configured polling cadence. Starting inference for every
-        // ~20 ms PCM frame keeps local Whisper permanently busy on tiny windows
-        // and prevents useful partial captions from reaching the HUD.
     }
 
-    func finish() async throws -> String {
-        tickTask?.cancel()
-        tickTask = nil
-        // One last live refresh, then full-pass final.
-        dirty = true
-        await recognize(force: true)
-        let wav = wavFromPCM16(pcm16)
+    func finish(finalWAV: Data?) async throws -> String {
+        // Let the in-flight caption pass unwind before the final decode. A local MLX
+        // model asked to run two transcriptions at once stalls both of them.
+        let loop = loopTask
+        loopTask = nil
+        loop?.cancel()
+        await loop?.value
+
+        // Prefer the recorder's own WAV: it covers the whole session at export gain,
+        // while this buffer starts when the backend finished opening and is capped.
+        let wav = finalWAV ?? wavFromPCM16(pcm16)
         let text = try await client.transcribe(
             wav: wav,
             configuration: configuration,
@@ -284,67 +298,70 @@ actor OverlappingWindowStreamingASRClient: StreamingASRClient {
             onEvent: nil,
             onUsage: { [onEvent] usage in onEvent(.usage(usage)) }
         )
-        latestLive = text
         onEvent(.final(text))
         onEvent(.done)
         return text
     }
 
     func cancel() async {
-        cancelled = true
-        tickTask?.cancel()
-        tickTask = nil
+        stopped = true
+        let loop = loopTask
+        loopTask = nil
+        loop?.cancel()
+        // Wait it out: the caller usually cancels in order to start the final
+        // transcription, and a local MLX model cannot serve both at once.
+        await loop?.value
     }
 
-    private func tickLoop() async {
-        while !Task.isCancelled && !cancelled {
-            try? await Task.sleep(nanoseconds: pollNanoseconds)
-            dirty = true
-            await pumpIfNeeded()
+    /// Pace refreshes off the measured decode time: a slow model then captions less
+    /// often instead of queueing work it can never catch up with.
+    private func captionLoop() async {
+        while !Task.isCancelled, !stopped {
+            let started = ContinuousClock.now
+            await pass()
+            let elapsed = ContinuousClock.now - started
+            let gap = min(Self.maxInterval, max(minInterval, elapsed))
+            try? await Task.sleep(for: gap)
         }
     }
 
-    private func pumpIfNeeded() async {
-        guard !cancelled, dirty, !inflight else { return }
-        dirty = false
-        inflight = true
-        defer {
-            inflight = false
-            if dirty, !cancelled {
-                Task { await self.pumpIfNeeded() }
-            }
-        }
-        await recognize(force: false)
-    }
+    private func pass() async {
+        passIndex += 1
+        let index = passIndex
+        let newFrames = appendedFrames - framesAtLastPass
+        framesAtLastPass = appendedFrames
+        let buffered = Double(pcm16.count) / 32_000
+        let committed = Double(committedBytes) / 32_000
+        StreamingASRLog.window.notice(
+            """
+            pass #\(index) buf=\(buffered, format: .fixed(precision: 1))s \
+            committed=\(committed, format: .fixed(precision: 1))s frames=+\(newFrames)
+            """
+        )
+        guard !stopped, pcm16.count - committedBytes >= minPassBytes else { return }
 
-    private func recognize(force: Bool) async {
-        guard !cancelled else { return }
-        // Need a little audio before first decode.
-        let minBytes = bytesPerSecond * 28 / 100 // ~0.28 s
-        guard pcm16.count - committedBytes >= minBytes || (force && pcm16.count > 0) else { return }
-
-        // Commit older audio when the live region grows beyond the window.
-        while pcm16.count - committedBytes > liveWindowBytes, !cancelled {
-            let commitTo = max(committedBytes, pcm16.count - liveKeepBytes)
-            guard commitTo > committedBytes + minBytes else { break }
-            let ok = await commitSegment(from: committedBytes, to: commitTo)
-            if ok {
-                committedBytes = commitTo
-                latestLive = ""
-                onEvent(.partial(""))
-            } else {
-                break
-            }
+        if pcm16.count - committedBytes > maxOpenBytes {
+            await commitHead()
         }
 
-        let liveFrom = min(committedBytes, pcm16.count)
-        guard let liveSlice = copyPCM(from: liveFrom, to: pcm16.count) else { return }
-        guard liveSlice.count >= minBytes || force else { return }
+        let openFrom = min(committedBytes, pcm16.count)
+        guard let open = copyPCM(from: openFrom, to: pcm16.count),
+              open.count >= minPassBytes else { return }
 
+        let started = ContinuousClock.now
         do {
-            let text = try await transcribePCM(liveSlice)
-            guard !cancelled, !text.isEmpty else { return }
-            latestLive = text
+            let text = try await transcribePCM(open)
+            let took = ContinuousClock.now - started
+            guard !stopped, !text.isEmpty else {
+                StreamingASRLog.window.notice("pass #\(index) empty after \(took, privacy: .public)")
+                return
+            }
+            StreamingASRLog.window.notice(
+                """
+                pass #\(index) ok open=\(Double(open.count) / 32_000, format: .fixed(precision: 1))s \
+                took=\(took, privacy: .public) chars=\(text.count)
+                """
+            )
             onEvent(.partial(text))
         } catch is CancellationError {
             return
@@ -355,8 +372,12 @@ actor OverlappingWindowStreamingASRClient: StreamingASRClient {
             case let .server(status, _) where status == 401 || status == 403:
                 onEvent(.error("转写需要 API Key：请在设置 → 语音识别中填写后重试"))
             case let .localRuntime(message):
+                StreamingASRLog.window.error("caption runtime failure: \(message, privacy: .public)")
                 onEvent(.error("流式字幕：\(message)"))
             default:
+                StreamingASRLog.window.error(
+                    "caption failed: \(error.localizedDescription, privacy: .public)"
+                )
                 onEvent(.error("流式转写失败：\(error.localizedDescription)"))
             }
         } catch {
@@ -364,19 +385,62 @@ actor OverlappingWindowStreamingASRClient: StreamingASRClient {
         }
     }
 
-    @discardableResult
-    private func commitSegment(from: Int, to: Int) async -> Bool {
+    /// Freeze the head of the open region so the next decodes stay affordable. A failure
+    /// here only leaves the region open — the next pass decodes it again and retries.
+    private func commitHead() async {
+        let target = pcm16.count - keepBytes
+        guard target > committedBytes + minPassBytes else { return }
+        let cut = quietestCut(from: committedBytes, to: target) ?? target
         // Copy before any await so actor reentrancy (appendPCM truncating pcm16) cannot
         // invalidate indices mid-flight.
-        guard let slice = copyPCM(from: from, to: to) else { return false }
+        guard let head = copyPCM(from: committedBytes, to: cut) else { return }
         do {
-            let text = try await transcribePCM(slice)
-            guard !cancelled, !text.isEmpty else { return false }
+            let text = try await transcribePCM(head)
+            guard !stopped, !text.isEmpty else { return }
+            StreamingASRLog.window.info(
+                "commit head=\(Double(head.count) / 32_000, format: .fixed(precision: 1))s chars=\(text.count)"
+            )
             onEvent(.stable(text))
-            return true
+            committedBytes = cut
+            onEvent(.partial(""))
         } catch {
-            return false
+            StreamingASRLog.window.info(
+                "commit skipped: \(error.localizedDescription, privacy: .public)"
+            )
         }
+    }
+
+    /// Byte offset of the quietest 100 ms in the last third of the range — the least bad
+    /// place to end a committed segment when no real pause is available.
+    private func quietestCut(from: Int, to: Int) -> Int? {
+        let frameBytes = bytesPerSecond / 10
+        guard to - from > frameBytes * 6 else { return nil }
+        let searchFrom = max(from + frameBytes, to - (to - from) / 3)
+        guard let region = copyPCM(from: searchFrom, to: to), region.count > frameBytes else {
+            return nil
+        }
+
+        let frameSamples = frameBytes / 2
+        let totalSamples = region.count / 2
+        var bestOffset: Int?
+        var bestEnergy = Double.greatestFiniteMagnitude
+        region.withUnsafeBytes { raw in
+            var start = 0
+            while start + frameSamples <= totalSamples {
+                var sum = 0.0
+                for index in start..<(start + frameSamples) {
+                    let sample = raw.loadUnaligned(fromByteOffset: index * 2, as: Int16.self)
+                    let value = Double(Int16(littleEndian: sample))
+                    sum += value * value
+                }
+                if sum < bestEnergy {
+                    bestEnergy = sum
+                    bestOffset = searchFrom + (start + frameSamples / 2) * 2
+                }
+                start += frameSamples / 2
+            }
+        }
+        return bestOffset
     }
 
     /// 0-based offsets into the logical PCM buffer, safe even if Data.startIndex ≠ 0.

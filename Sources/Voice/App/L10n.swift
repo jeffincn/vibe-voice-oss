@@ -293,7 +293,6 @@ enum L10n {
         case timingHTMLMilliseconds
         case timingHTMLDuration
         case timingHTMLNoRecords
-        case japaneseModelRequirement
         case japaneseNaturalCaption
 
         // MARK: Result banner
@@ -338,7 +337,9 @@ enum L10n {
         case launchAtLoginOff
         case launchAtLoginFailed // %@
         case accessibilityGranted
-        case accessibilityPromptOpened
+        case pastePermissionHelp
+        case openAccessibilitySettings
+        case errPasteTargetUnavailable
         case structuredPrefix // used in outputCaption
         case promptCompileArrow // Prompt 编译 →
 
@@ -714,8 +715,7 @@ enum L10n {
         .timingHTMLMilliseconds: "毫秒",
         .timingHTMLDuration: "时长",
         .timingHTMLNoRecords: "暂无记录",
-        .japaneseModelRequirement: "日语自然化输出需要 5.6 或更高版本的模型；当前模型未通过版本检查。",
-        .japaneseNaturalCaption: "日语会按自然的母语文体整理（需要 5.6 或更高版本模型）。",
+        .japaneseNaturalCaption: "日语会按自然的母语文体整理。",
 
         .justNow: "刚刚",
         .recognitionComplete: "识别完成",
@@ -724,7 +724,7 @@ enum L10n {
 
         .supersededByNewRecording: "新的录音覆盖了进行中的任务",
         .pasteFailedNoFocus: "处理成功，但无法写入当前输入框",
-        .pasteFailedDetail: "处理成功，但无法写入：%@内容已复制，请手动粘贴。",
+        .pasteFailedDetail: "已复制，可按 ⌘V 粘贴。%@",
         .cancelled: "已取消",
         .cancelledPeriod: "已取消。",
         .checkingLocalASR: "正在检查本地 ASR…",
@@ -751,13 +751,15 @@ enum L10n {
         .translationFailed: "翻译失败：%@",
         .enableLLMInSettings: "请先在翻译与整理中启用并配置 LLM API 模式",
         .reformatPasteFailed: "整理成功，但无法写入当前输入框",
-        .reformatPasteFailedDetail: "整理成功，但无法写入：%@内容已复制，请手动粘贴。",
+        .reformatPasteFailedDetail: "整理结果已复制，可按 ⌘V 粘贴。%@",
         .launchAtLoginNeedAllow: "需要在系统设置的登录项中允许 Vibe Voice OSS。",
         .launchAtLoginOn: "已启用",
         .launchAtLoginOff: "已关闭",
         .launchAtLoginFailed: "设置失败：%@",
-        .accessibilityGranted: "辅助使用权限已授权，可以自动写入当前输入框。",
-        .accessibilityPromptOpened: "已打开辅助使用授权提示；授权前会只复制到剪贴板，不会反复弹窗。",
+        .accessibilityGranted: "已获得自动写入权限。",
+        .pastePermissionHelp: "自动粘贴需要辅助功能权限。请开启 Vibe Voice OSS；如果已开启但仍无效，请移除旧条目，重新添加“应用程序”中的 Vibe Voice OSS.app。",
+        .openAccessibilitySettings: "打开辅助功能设置",
+        .errPasteTargetUnavailable: "无法切回录音时的应用。",
         .structuredPrefix: "结构化：%@",
         .promptCompileArrow: "Prompt 编译 → %@（%@）",
         .cleartextEndpointWarning: "警告：明文 HTTP 远程端点",
@@ -797,7 +799,7 @@ enum L10n {
         .errPromptCompile: "Prompt 编译失败：%@",
         .errPromptIRInvalid: "Prompt IR 无法解析：%@",
         .errPromptIREmpty: "Prompt IR 为空，无法编译。",
-        .errAccessibilityDenied: "需要辅助功能权限才能向当前光标插入文字。请在系统设置 → 隐私与安全 → 辅助功能中关闭再重新打开 Vibe Voice OSS 的开关。",
+        .errAccessibilityDenied: "自动粘贴需要辅助功能权限。",
         .errCannotCreateEvent: "无法生成文本输入事件。",
         .errVADModelMissing: "Silero VAD 模型未准备：%@。请运行 scripts/prepare-silero-vad.sh。",
         .errVADModelLoadFailed: "Silero VAD 加载失败：%@",
@@ -1085,8 +1087,7 @@ enum L10n {
         .timingHTMLMilliseconds: "Milliseconds",
         .timingHTMLDuration: "Duration",
         .timingHTMLNoRecords: "No records",
-        .japaneseModelRequirement: "Natural Japanese output requires model version 5.6 or later; the current model did not pass the version check.",
-        .japaneseNaturalCaption: "Japanese output uses natural native-language editing (requires model version 5.6 or later).",
+        .japaneseNaturalCaption: "Japanese output uses natural native-language editing.",
 
         .justNow: "Just now",
         .recognitionComplete: "Recognition complete",
@@ -1095,7 +1096,7 @@ enum L10n {
 
         .supersededByNewRecording: "A new recording replaced the in-progress job",
         .pasteFailedNoFocus: "Done, but couldn’t insert into the focused field",
-        .pasteFailedDetail: "Done, but couldn’t insert: %@. Text is copied — paste manually.",
+        .pasteFailedDetail: "Copied. Press ⌘V to paste. %@",
         .cancelled: "Cancelled",
         .cancelledPeriod: "Cancelled.",
         .checkingLocalASR: "Checking local ASR…",
@@ -1122,13 +1123,15 @@ enum L10n {
         .translationFailed: "Translation failed: %@",
         .enableLLMInSettings: "Enable and configure LLM API mode under Translate & format first",
         .reformatPasteFailed: "Formatted, but couldn’t insert into the focused field",
-        .reformatPasteFailedDetail: "Formatted, but couldn’t insert: %@. Text is copied — paste manually.",
+        .reformatPasteFailedDetail: "Formatted text copied. Press ⌘V to paste. %@",
         .launchAtLoginNeedAllow: "Allow Vibe Voice OSS in Login Items in System Settings.",
         .launchAtLoginOn: "On",
         .launchAtLoginOff: "Off",
         .launchAtLoginFailed: "Couldn’t update setting: %@",
-        .accessibilityGranted: "Accessibility is granted — text can be inserted into the focused field.",
-        .accessibilityPromptOpened: "Opened the Accessibility prompt. Until granted, text is copied only (no repeat prompts).",
+        .accessibilityGranted: "Automatic text insertion is authorized.",
+        .pastePermissionHelp: "Enable Vibe Voice OSS in Accessibility. If it’s already enabled but paste still fails, remove the old entry and add Vibe Voice OSS.app from Applications.",
+        .openAccessibilitySettings: "Open Accessibility settings",
+        .errPasteTargetUnavailable: "Couldn’t switch back to the recording target.",
         .structuredPrefix: "Structured: %@",
         .promptCompileArrow: "Prompt compile → %@ (%@)",
         .cleartextEndpointWarning: "Warning: clear-text HTTP endpoint",
@@ -1168,7 +1171,7 @@ enum L10n {
         .errPromptCompile: "Prompt compilation failed: %@",
         .errPromptIRInvalid: "Prompt IR could not be parsed: %@",
         .errPromptIREmpty: "Prompt IR is empty, nothing to compile.",
-        .errAccessibilityDenied: "Accessibility permission is required to insert text at the cursor. In System Settings → Privacy & Security → Accessibility, turn the Vibe Voice OSS switch off and back on.",
+        .errAccessibilityDenied: "Auto-paste needs Accessibility access.",
         .errCannotCreateEvent: "Couldn’t create the text input event.",
         .errVADModelMissing: "The Silero VAD model is not prepared: %@. Run scripts/prepare-silero-vad.sh.",
         .errVADModelLoadFailed: "Silero VAD failed to load: %@",
@@ -1375,7 +1378,7 @@ enum L10n {
         .reformatButtonTitle: "整理し直す",
         .supersededByNewRecording: "新しい録音によって処理中のタスクが置き換えられました",
         .pasteFailedNoFocus: "完了しましたが、フォーカス中の入力欄へ挿入できませんでした",
-        .pasteFailedDetail: "挿入できませんでした：%@。テキストはコピー済みです。手動で貼り付けてください。",
+        .pasteFailedDetail: "コピー済みです。⌘V で貼り付けてください。%@",
         .cancelled: "キャンセルしました",
         .cancelledPeriod: "キャンセルしました。",
         .checkingLocalASR: "ローカル ASR を確認中…",
@@ -1402,13 +1405,15 @@ enum L10n {
         .translationFailed: "翻訳に失敗：%@",
         .enableLLMInSettings: "先に「翻訳と整理」で LLM API を有効にして設定してください",
         .reformatPasteFailed: "整理しましたが、フォーカス中の入力欄へ挿入できませんでした",
-        .reformatPasteFailedDetail: "整理結果を挿入できませんでした：%@。テキストはコピー済みです。",
+        .reformatPasteFailedDetail: "整理結果をコピーしました。⌘V で貼り付けてください。%@",
         .launchAtLoginNeedAllow: "システム設定のログイン項目で Vibe Voice OSS を許可してください。",
         .launchAtLoginOn: "オン",
         .launchAtLoginOff: "オフ",
         .launchAtLoginFailed: "設定を更新できませんでした：%@",
-        .accessibilityGranted: "アクセシビリティが許可されています。フォーカス中の入力欄へ挿入できます。",
-        .accessibilityPromptOpened: "アクセシビリティ設定を開きました。許可されるまではテキストのみコピーします。",
+        .accessibilityGranted: "自動入力が許可されています。",
+        .pastePermissionHelp: "アクセシビリティで Vibe Voice OSS を許可してください。許可済みでも貼り付けられない場合は、古い項目を削除し、「アプリケーション」から Vibe Voice OSS.app を追加し直してください。",
+        .openAccessibilitySettings: "アクセシビリティ設定を開く",
+        .errPasteTargetUnavailable: "録音開始時のアプリに戻れませんでした。",
         .structuredPrefix: "構造化：%@",
         .promptCompileArrow: "Prompt 作成 → %@（%@）",
         .voicePipeline: "Voice Pipeline（VAD セグメント）",
@@ -1488,8 +1493,7 @@ enum L10n {
         .timingHTMLMilliseconds: "ミリ秒",
         .timingHTMLDuration: "時間",
         .timingHTMLNoRecords: "記録なし",
-        .japaneseModelRequirement: "自然な日本語の出力にはバージョン 5.6 以上のモデルが必要です。現在のモデルはバージョン確認を通過しませんでした。",
-        .japaneseNaturalCaption: "日本語は自然な母語の文体で整理します（バージョン 5.6 以上のモデルが必要です）。",
+        .japaneseNaturalCaption: "日本語は自然な母語の文体で整理します。",
         .cleartextEndpointWarning: "警告: 平文 HTTP のリモートエンドポイント",
         .vadBackendSilero: "Silero CoreML",
         .vadBackendEnergy: "エネルギー VAD（縮退）",
@@ -1527,7 +1531,7 @@ enum L10n {
         .errPromptCompile: "プロンプトのコンパイルに失敗しました：%@",
         .errPromptIRInvalid: "プロンプト IR を解析できません：%@",
         .errPromptIREmpty: "プロンプト IR が空のためコンパイルできません。",
-        .errAccessibilityDenied: "カーソル位置にテキストを挿入するにはアクセシビリティ権限が必要です。システム設定 → プライバシーとセキュリティ → アクセシビリティ で Vibe Voice OSS のスイッチをオフにしてからオンに戻してください。",
+        .errAccessibilityDenied: "自動貼り付けにはアクセシビリティ権限が必要です。",
         .errCannotCreateEvent: "テキスト入力イベントを生成できません。",
         .errVADModelMissing: "Silero VAD モデルが準備されていません：%@。scripts/prepare-silero-vad.sh を実行してください。",
         .errVADModelLoadFailed: "Silero VAD の読み込みに失敗しました：%@",

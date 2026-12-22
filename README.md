@@ -8,7 +8,7 @@ Licensed under the [MIT License](LICENSE).
 
 - macOS 15+
 - Apple Silicon
-- Xcode 16+
+- Swift 6.2 or later and the Xcode Metal toolchain
 - Optional: a local (or otherwise trusted) OpenAI-compatible ASR / LLM endpoint
 
 ## Install
@@ -40,15 +40,14 @@ brew install --cask --force vibe-voice-oss
 1. Build and run:
 
 ```bash
-chmod +x scripts/build-app.sh
-./scripts/build-app.sh
-open "dist/Vibe Voice OSS.app"
+zsh scripts/build-app.sh
+open "/Applications/Vibe Voice OSS.app"
 ```
 
 By default the app uses **Integrated ASR** with WhisperKit. Use **Prepare Model** in Settings to download or repair the selected local ASR model. Qwen3-ASR is available through `mlx-swift-asr` and defaults to the Hugging Face repo `mlx-community/Qwen3-ASR-0.6B-6bit`; you can also point it at an existing local MLX model directory. You can switch the ASR mode to an OpenAI-compatible API endpoint in Settings.
 
-The build installs as **Vibe Voice OSS** (bundle id `app.vibevoice.oss.macos`, version **0.7.0**) into both `dist/` and `/Applications`.
-First launch needs Microphone and Accessibility permissions.
+The build installs **Vibe Voice OSS** (bundle id `app.vibevoice.oss.macos`, version **0.8.0**) into both `dist/` and `/Applications`.
+Allow Microphone for recording. For automatic insertion, enable **Vibe Voice OSS** in System Settings → Privacy & Security → Accessibility. If an older entry no longer works, remove it and add `/Applications/Vibe Voice OSS.app`. The separate **Vibe Type** input method does not need this permission.
 
 See the [Changelog](CHANGELOG.md) for upgrade guidance and a complete summary of changes since 0.4.
 
@@ -65,8 +64,8 @@ Open Settings from the menu bar to configure:
 - API ASR HTTP endpoint, optional API key, model name, language, hotspot prompt
 - API streaming mode and WebSocket URL
 - LLM API mode, endpoint / key / model for translation, structured cleanup, and prompt compile
-- Multi-language output: always emit the cleaned original first, then select up to three translations (English, Simplified Chinese, written Cantonese, Taiwan Mandarin with Traditional Chinese and Bopomofo, Japanese, Korean, French, Spanish, Hindi, Thai, Italian, Greek, Hebrew, Arabic, or Vietnamese)
-- Interface languages: Simplified Chinese, English, and Japanese. Japanese translation uses a native-style editing prompt and requires a configured model version 5.6 or later.
+- Multi-language output: keep the original alone, or select up to three translations with or without the original (English, Simplified Chinese, written Cantonese, Taiwan Mandarin with Traditional Chinese and Bopomofo, Japanese, Korean, French, Spanish, Hindi, Thai, Italian, Greek, Hebrew, Arabic, or Vietnamese)
+- Interface languages: Simplified Chinese, English, and Japanese. Japanese output uses the configured translation model with a prompt for natural, idiomatic Japanese.
 - Custom cleanup / output Prompt: define the desired information structure, editing rules, and writing style; spoken self-corrections are resolved to the final stated intent
 - Input device, hotkeys, launch-at-login
 
@@ -83,7 +82,7 @@ Hotkey → capture microphone → hotkey again → 16 kHz mono WAV
 → insert into the focused app
 ```
 
-Insertion prefers Accessibility APIs; some Electron/Chromium editors fall back to a real paste event. Successful transcripts can always be copied from the menu.
+Native text fields use Accessibility when possible. Claude (including Code), Codex, Electron editors and terminals such as Ghostty use ⌘V so the application handles the paste itself. Successful transcripts can always be copied from the menu.
 
 ## Development
 

@@ -3,11 +3,9 @@ import XCTest
 
 @MainActor
 final class StageTimingTests: XCTestCase {
-    override func setUp() {
-        super.setUp()
-        // StageTimingStore is backed by the app's shared SQLite database; isolate tests
-        // from prior local runs so retention does not change expected counts.
-        DataStore.shared.clearPipelineRuns()
+    func testSharedPersistenceIsIsolatedFromInstalledApp() {
+        let temp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+        XCTAssertEqual(PersistenceDirectory.url.deletingLastPathComponent().resolvingSymlinksInPath(), temp)
     }
 
     func testRecordsPerStageDurations() async throws {
@@ -81,14 +79,15 @@ final class StageTimingTests: XCTestCase {
 
     func testSupersedeClosesPreviousSession() {
         let store = StageTimingStore()
+        let priorCount = store.sessions.count
         store.beginSession()
         store.enter(.transcribing)
         store.beginSession(promptTarget: "Grok")
-        XCTAssertEqual(store.sessions.count, 1)
+        XCTAssertEqual(store.sessions.count, priorCount + 1)
         XCTAssertEqual(store.sessions.first?.outcome, .superseded)
         store.enter(.recording)
         store.finishSession(outcome: .success)
-        XCTAssertEqual(store.sessions.count, 2)
+        XCTAssertEqual(store.sessions.count, priorCount + 2)
         XCTAssertEqual(store.sessions.first?.promptTarget, "Grok")
     }
 }

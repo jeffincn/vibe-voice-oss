@@ -165,6 +165,12 @@ final class TokenUsageStore: ObservableObject {
 /// Shared directory for persisting app data.
 enum PersistenceDirectory {
     static let url: URL = {
+        // Settings, timing and usage share a database and migrate legacy files here.
+        // Never open the installed application's data from a test runner.
+        if KeychainStore.isRunningInTests {
+            return FileManager.default.temporaryDirectory
+                .appendingPathComponent("VibeVoiceOSSTests-\(UUID().uuidString)", isDirectory: true)
+        }
         let appSupport = FileManager.default.urls(
             for: .applicationSupportDirectory, in: .userDomainMask
         ).first ?? URL(fileURLWithPath: NSHomeDirectory())

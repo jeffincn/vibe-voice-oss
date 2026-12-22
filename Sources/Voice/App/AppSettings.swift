@@ -12,9 +12,6 @@ struct TargetLanguage: Identifiable, Hashable {
 
     var translates: Bool { !promptName.isEmpty }
 
-    /// Japanese copy editing is intentionally gated to models with the requested quality floor.
-    var minimumModelVersion: Double? { id == "ja" ? 5.6 : nil }
-
     /// Scripts that provide a useful signal that the model honored this target language.
     private var expectedScriptRanges: [ClosedRange<UInt32>] {
         switch id {
