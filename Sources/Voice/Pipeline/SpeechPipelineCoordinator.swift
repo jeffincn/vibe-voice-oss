@@ -11,6 +11,7 @@ final class SpeechPipelineCoordinator: ObservableObject, @unchecked Sendable {
     @Published private(set) var voiceProcessingEnabled = false
     @Published private(set) var vadUsesCoreML = false
     @Published private(set) var lastCompletedText = ""
+    @Published private(set) var livePartialText = ""
     /// All segment texts in this listen session (one entry per VAD cut).
     @Published private(set) var segmentTexts: [String] = []
 
@@ -26,6 +27,8 @@ final class SpeechPipelineCoordinator: ObservableObject, @unchecked Sendable {
     private var sessionStartedAt: CFAbsoluteTime = 0
     /// Single consumer that transcribes segments one at a time, in capture order.
     private var asrTask: Task<Void, Never>?
+    private var partialTask: Task<Void, Never>?
+    private var _isTranscribingSegment = false
     private var _segmentSink: AsyncStream<SpeechSegment>.Continuation?
     /// Invalidates callbacks from ASR work belonging to a previous session.
     private var sessionGeneration = 0
@@ -43,6 +46,11 @@ final class SpeechPipelineCoordinator: ObservableObject, @unchecked Sendable {
     private var isRunningFlag: Bool {
         get { stateLock.withLock { _isRunning } }
         set { stateLock.withLock { _isRunning = newValue } }
+    }
+
+    private var isTranscribingSegment: Bool {
+        get { stateLock.withLock { _isTranscribingSegment } }
+        set { stateLock.withLock { _isTranscribingSegment = newValue } }
     }
 
     /// Written from the main actor on start/stop, read from the capture queue.
@@ -77,15 +85,20 @@ final class SpeechPipelineCoordinator: ObservableObject, @unchecked Sendable {
     ) async {
         guard !isRunningFlag else { return }
         sessionGeneration += 1
+        let generation = sessionGeneration
         self.configuration = configuration
         state = .listening // optimistic UI while preparing; rolled back on failure
 
-        startSegmentConsumer(generation: sessionGeneration)
+        startSegmentConsumer(generation: generation)
 
         do {
             try vad.load()
             vadUsesCoreML = vad.usesCoreML
             try await asr.prepare(configuration: configuration)
+            guard generation == sessionGeneration else {
+                capture.stop()
+                return
+            }
 
             vad.reset()
             segmenter.reset()
@@ -96,6 +109,7 @@ final class SpeechPipelineCoordinator: ObservableObject, @unchecked Sendable {
             // Cleared so a new session that produces the same text as the last one is
             // still seen as a change by subscribers.
             lastCompletedText = ""
+            livePartialText = ""
             stateLock.withLock { sessionSamples.reset() }
 
             // Levels/bands are derived from gain-normalized samples inside handleSamples
@@ -114,10 +128,15 @@ final class SpeechPipelineCoordinator: ObservableObject, @unchecked Sendable {
             // no output graph, so VPIO would start "successfully" yet deliver silence (flat level,
             // no segments). Use the plain input tap (same proven path as push-to-talk) here.
             try await capture.start(deviceUID: deviceUID, enableVoiceProcessing: false)
+            guard generation == sessionGeneration else {
+                capture.stop()
+                return
+            }
             voiceProcessingEnabled = capture.isVoiceProcessingEnabled
             sessionStartedAt = CFAbsoluteTimeGetCurrent()
             isRunningFlag = true
             state = .listening
+            startLivePartialLoop(generation: generation)
             SpeechPipelineLog.coordinator.info(
                 "pipeline listening device=\(self.capture.activeDeviceName, privacy: .public) vp=\(self.voiceProcessingEnabled) vadCoreML=\(self.vadUsesCoreML)"
             )
@@ -125,6 +144,7 @@ final class SpeechPipelineCoordinator: ObservableObject, @unchecked Sendable {
             capture.stop()
             stopSegmentConsumer()
             isRunningFlag = false
+            guard generation == sessionGeneration else { return }
             state = .failed(error.localizedDescription)
             SpeechPipelineLog.coordinator.error(
                 "pipeline start failed: \(error.localizedDescription, privacy: .public)"
@@ -140,6 +160,7 @@ final class SpeechPipelineCoordinator: ObservableObject, @unchecked Sendable {
         capture.stop()
         isRunningFlag = false
         state = .idle
+        livePartialText = ""
         audioLevel = 0
         audioBands = .silent
         SpeechPipelineLog.coordinator.info(
@@ -247,13 +268,99 @@ final class SpeechPipelineCoordinator: ObservableObject, @unchecked Sendable {
 
     @MainActor
     private func stopSegmentConsumer() {
+        partialTask?.cancel()
+        partialTask = nil
         segmentSink?.finish()
         segmentSink = nil
         asrTask?.cancel()
         asrTask = nil
     }
 
+    @MainActor
+    private func startLivePartialLoop(generation: Int) {
+        partialTask?.cancel()
+        guard let config = configuration else { return }
+        let minIntervalMs: UInt64
+        let minGrowthSamples: Int
+        let maxWindowSamples: Int
+        switch config.integratedEngine {
+        case .senseVoiceOnnx:
+            minIntervalMs = 220
+            minGrowthSamples = 2_400
+            maxWindowSamples = 16_000 * 10
+        case .qwen3MLX:
+            minIntervalMs = 450
+            minGrowthSamples = 4_800
+            maxWindowSamples = 16_000 * 10
+        case .whisperMLX:
+            minIntervalMs = 400
+            minGrowthSamples = 4_000
+            maxWindowSamples = 16_000 * 12
+        }
+
+        partialTask = Task { [weak self] in
+            var lastUtteranceStart: Int?
+            var lastEndIndex = 0
+            while !Task.isCancelled {
+                guard let self, self.isRunningFlag else { return }
+                if self.isTranscribingSegment {
+                    try? await Task.sleep(for: .milliseconds(100))
+                    continue
+                }
+                guard let snapshot = self.segmenter.activeSpeechSnapshot(
+                    minSamples: 6_400,
+                    maxSamples: maxWindowSamples
+                ) else {
+                    try? await Task.sleep(for: .milliseconds(100))
+                    continue
+                }
+                if snapshot.utteranceStartIndex == lastUtteranceStart,
+                   (snapshot.endSampleIndex - lastEndIndex) < minGrowthSamples {
+                    try? await Task.sleep(for: .milliseconds(90))
+                    continue
+                }
+
+                let started = ContinuousClock.now
+                do {
+                    let result = try await self.asr.transcribe(
+                        samples: snapshot.samples,
+                        configuration: config,
+                        priorContext: nil
+                    )
+                    guard !Task.isCancelled else { return }
+                    lastUtteranceStart = snapshot.utteranceStartIndex
+                    lastEndIndex = snapshot.endSampleIndex
+                    await MainActor.run {
+                        guard self.sessionGeneration == generation,
+                              self.isRunningFlag,
+                              !self.isTranscribingSegment else { return }
+                        self.livePartialText = result.text
+                    }
+                } catch is CancellationError {
+                    return
+                } catch PipelineASRServiceError.emptyText, TranscriptionError.emptyText {
+                    lastUtteranceStart = snapshot.utteranceStartIndex
+                    lastEndIndex = snapshot.endSampleIndex
+                } catch {
+                    SpeechPipelineLog.coordinator.debug(
+                        "live partial skipped: \(error.localizedDescription, privacy: .public)"
+                    )
+                }
+
+                let elapsed = ContinuousClock.now - started
+                let gap = min(
+                    Duration.milliseconds(1_000),
+                    max(Duration.milliseconds(minIntervalMs), elapsed / 2)
+                )
+                try? await Task.sleep(for: gap)
+            }
+        }
+    }
+
     private func transcribe(segment: SpeechSegment, generation: Int) async {
+        isTranscribingSegment = true
+        defer { isTranscribingSegment = false }
+
         let context: (configuration: TranscriptionConfiguration, prior: String, index: Int)?
         context = await MainActor.run {
             guard self.sessionGeneration == generation, self.isRunningFlag,
@@ -283,6 +390,7 @@ final class SpeechPipelineCoordinator: ObservableObject, @unchecked Sendable {
                 } else {
                     self.accumulatedTranscript += "\n" + result.text
                 }
+                self.livePartialText = ""
                 self.lastCompletedText = result.text
                 self.state = .completed(result.text)
             }

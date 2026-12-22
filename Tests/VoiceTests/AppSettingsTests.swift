@@ -8,7 +8,8 @@ final class AppSettingsTests: XCTestCase {
         let settings = AppSettings(defaults: defaults)
 
         XCTAssertEqual(settings.asrBackend, .integrated)
-        XCTAssertEqual(settings.integratedASREngine, .whisperMLX)
+        XCTAssertEqual(settings.integratedASREngine, .senseVoiceOnnx)
+        XCTAssertEqual(settings.qwenModelRepo, AppSettings.defaultQwenModelRepo)
         XCTAssertEqual(settings.whisperKitModel, IntegratedASREngine.whisperMLX.defaultModel)
         // API keys/models can be present in the developer Keychain; the explicit backend
         // preference still controls whether LLM processing is enabled for this suite.
@@ -76,6 +77,20 @@ final class AppSettingsTests: XCTestCase {
         let settings = AppSettings(defaults: isolatedDefaults())
         settings.setIncludeOriginalOutput(false)
 
+        XCTAssertTrue(settings.includeOriginalOutput)
+        XCTAssertEqual(settings.outputLanguageSummary, "仅原文")
+    }
+
+    func testClearTargetLanguagesRestoresOriginalOnly() {
+        let settings = AppSettings(defaults: isolatedDefaults())
+        settings.setTargetLanguageSelected(TargetLanguage.resolve(id: "ja"), selected: true)
+        settings.setTargetLanguageSelected(TargetLanguage.resolve(id: "zh-Hans"), selected: true)
+        XCTAssertEqual(settings.targetLanguageIDs, ["ja", "zh-Hans"])
+        XCTAssertFalse(settings.includeOriginalOutput)
+
+        settings.clearTargetLanguages()
+
+        XCTAssertTrue(settings.targetLanguageIDs.isEmpty)
         XCTAssertTrue(settings.includeOriginalOutput)
         XCTAssertEqual(settings.outputLanguageSummary, "仅原文")
     }
@@ -153,6 +168,20 @@ final class AppSettingsTests: XCTestCase {
 
         XCTAssertEqual(settings.whisperKitModel, "large-v3-v20240930_626MB")
         XCTAssertEqual(defaults.string(forKey: "whisperKitModel"), "large-v3-v20240930_626MB")
+    }
+
+    func testChangingQwenRepoClearsManagedModelPathOnly() {
+        let settings = AppSettings(defaults: isolatedDefaults())
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let managed = documents.appendingPathComponent("huggingface/models/mlx-community/Qwen3-ASR-0.6B-6bit").path
+        settings.integratedASRModelPath = managed
+        settings.qwenModelRepo = "mlx-community/Qwen3-ASR-1.7B-8bit"
+        XCTAssertEqual(settings.integratedASRModelPath, "")
+
+        let custom = "/tmp/my-custom-qwen-model"
+        settings.integratedASRModelPath = custom
+        settings.qwenModelRepo = "mlx-community/Qwen3-ASR-0.6B-4bit"
+        XCTAssertEqual(settings.integratedASRModelPath, custom)
     }
 
     func testRoleCandidatesAreLimitedToThreeAndClearingSelectionUnlocksRole() {

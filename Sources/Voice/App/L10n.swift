@@ -28,6 +28,7 @@ enum L10n {
         case cancelOptimize
         case cancelRoute
         case outputLanguage
+        case resetOutputLanguages
         case promptOptimize
         case targetAgent
         case moreOutputOptions
@@ -120,8 +121,14 @@ enum L10n {
         case asrAPI
         case asrIntegratedCaption
         case asrAPICaption
+        case engineSenseVoiceLabel
+        case engineSenseVoiceCaption
+        case engineQwenLabel
+        case engineWhisperLabel
         case engineQwenCaption
         case engineWhisperCaption
+        case senseVoiceDownloadCaption
+        case senseVoiceStorageCaption // %@
         case llmDisabled
         case llmAPI
         case llmDisabledCaption
@@ -336,6 +343,14 @@ enum L10n {
         case apiNoLocalModel
         case preparingLocalASR
         case prepareLocalASRFailed // %@
+        case serviceCheckingModel // %@
+        case serviceAutoSetupHint // %@
+        case serviceReadyDetail // %@
+        case serviceReadyBadge // %@
+        case serviceRetrySetup
+        case serviceFailedBadge // %@
+        case serviceSwitchToSenseVoice
+        case senseVoiceFailureHint
         case llmPostProcessOff
         case configureLLMFirst
         case connectingTranslation
@@ -479,6 +494,7 @@ enum L10n {
         .cancelOptimize: "取消优化",
         .cancelRoute: "取消路由",
         .outputLanguage: "输出语言",
+        .resetOutputLanguages: "重置为仅原文",
         .promptOptimize: "Prompt 优化",
         .targetAgent: "目标 Agent",
         .moreOutputOptions: "更多输出选项",
@@ -565,10 +581,16 @@ enum L10n {
 
         .asrIntegrated: "集成模式 · 本地原生",
         .asrAPI: "API 模式 · OpenAI 兼容",
-        .asrIntegratedCaption: "默认使用 WhisperKit 本地转写；Qwen3-ASR 需选择已下载的 MLX 模型目录；不需要 ASR API 服务。",
+        .asrIntegratedCaption: "默认使用 SenseVoiceSmall int8（约 230 MB，纯 CPU 极速识别），内置国内镜像自动切换、断点续传与 SHA-256 校验；Qwen3-ASR 与 WhisperKit 保留为进阶高精度引擎。",
         .asrAPICaption: "连接 oMLX 或远端 OpenAI-compatible /v1/audio/transcriptions 服务。",
-        .engineQwenCaption: "Swift 原生 MLX 推理，无 Python 运行时；需要选择已下载的 Qwen3-ASR MLX 模型目录。",
-        .engineWhisperCaption: "使用 WhisperKit/Core ML，本地自动下载并缓存所选 WhisperKit 模型。",
+        .engineSenseVoiceLabel: "SenseVoiceSmall int8（默认轻量 · 230 MB）",
+        .engineSenseVoiceCaption: "基于 sherpa-onnx 的非自回归模型，纯 CPU 一句话约 100–300 ms；支持中文、英文、粤语、日语、韩语与自动标点。",
+        .engineQwenLabel: "Qwen3-ASR 0.6B（进阶高精度 · 850 MB）",
+        .engineWhisperLabel: "WhisperKit（进阶多语种 · Core ML）",
+        .engineQwenCaption: "进阶引擎：Swift 原生 MLX GPU 推理，体积约 850 MB；首次使用自动下载并生成分词器配置。",
+        .engineWhisperCaption: "进阶引擎：使用 WhisperKit/Core ML，适合需要特定 Whisper 变体的场景。",
+        .senseVoiceDownloadCaption: "下载顺序：优先 ModelScope / HF-Mirror 国内源，超时或失败时自动回退 Hugging Face / GitHub Release；支持 HTTP Range 断点续传与 SHA-256 完整性校验。",
+        .senseVoiceStorageCaption: "本地模型目录：%@",
         .llmDisabled: "关闭",
         .llmAPI: "API 模式",
         .llmDisabledCaption: "仅输出 ASR 原文；翻译、整理和 Prompt 编译不会运行。",
@@ -774,6 +796,14 @@ enum L10n {
         .apiNoLocalModel: "API 模式不需要下载本地 ASR 模型",
         .preparingLocalASR: "正在准备本地 ASR 模型…",
         .prepareLocalASRFailed: "准备本地 ASR 失败：%@",
+        .serviceCheckingModel: "正在检查本地语音服务（%@）…",
+        .serviceAutoSetupHint: "启动后会自动检查、下载并预热 %@，无需手动配置命令行工具。",
+        .serviceReadyDetail: "本地语音服务已就绪：%@",
+        .serviceReadyBadge: "本地语音已就绪 · %@",
+        .serviceRetrySetup: "重试安装",
+        .serviceFailedBadge: "本地语音未就绪：%@",
+        .serviceSwitchToSenseVoice: "改用默认轻量引擎（SenseVoiceSmall 230 MB）",
+        .senseVoiceFailureHint: "无需任何登录或命令行工具。请检查网络连接后点击「重试安装」，内置下载器会自动轮询 ModelScope / HF-Mirror / Hugging Face / GitHub Release 并支持断点续传。",
         .llmPostProcessOff: "翻译/整理/Prompt 编译已关闭",
         .configureLLMFirst: "请先配置 LLM API 地址和模型名",
         .connectingTranslation: "正在连接翻译模型…",
@@ -869,6 +899,7 @@ enum L10n {
         .cancelOptimize: "Cancel Prompt compile",
         .cancelRoute: "Cancel smart route",
         .outputLanguage: "Output language",
+        .resetOutputLanguages: "Reset to original only",
         .promptOptimize: "Prompt optimize",
         .targetAgent: "Target agent",
         .moreOutputOptions: "More output options",
@@ -955,10 +986,16 @@ enum L10n {
 
         .asrIntegrated: "Integrated · on-device",
         .asrAPI: "API · OpenAI-compatible",
-        .asrIntegratedCaption: "WhisperKit on-device by default; Qwen3-ASR needs a downloaded MLX model folder. No ASR API server required.",
+        .asrIntegratedCaption: "Uses SenseVoiceSmall int8 (~230 MB, fast CPU inference) by default with multi-mirror fallback, resumable downloads, and SHA-256 verification. Qwen3-ASR and WhisperKit remain available as advanced engines.",
         .asrAPICaption: "Connect to oMLX or a remote OpenAI-compatible /v1/audio/transcriptions endpoint.",
-        .engineQwenCaption: "Native Swift MLX inference (no Python). Select a downloaded Qwen3-ASR MLX model folder.",
-        .engineWhisperCaption: "WhisperKit / Core ML — downloads and caches the selected WhisperKit model locally.",
+        .engineSenseVoiceLabel: "SenseVoiceSmall int8 (Default lightweight · 230 MB)",
+        .engineSenseVoiceCaption: "Non-autoregressive sherpa-onnx model (~100–300 ms on CPU) supporting Chinese, English, Cantonese, Japanese, Korean, and ITN.",
+        .engineQwenLabel: "Qwen3-ASR 0.6B (Advanced · 850 MB)",
+        .engineWhisperLabel: "WhisperKit (Advanced multilingual · Core ML)",
+        .engineQwenCaption: "Advanced engine: native Swift MLX GPU inference (~850 MB); automatically downloaded and tokenized on first use.",
+        .engineWhisperCaption: "Advanced engine: WhisperKit / Core ML for users who prefer specific Whisper model variants.",
+        .senseVoiceDownloadCaption: "Download priority: ModelScope → HF-Mirror → Hugging Face → GitHub Release archive, with HTTP Range resume and SHA-256 verification.",
+        .senseVoiceStorageCaption: "Local model folder: %@",
         .llmDisabled: "Off",
         .llmAPI: "API",
         .llmDisabledCaption: "ASR text only; translation, formatting, and Prompt compile stay off.",
@@ -1164,6 +1201,14 @@ enum L10n {
         .apiNoLocalModel: "API mode doesn’t need a local ASR model download",
         .preparingLocalASR: "Preparing local ASR model…",
         .prepareLocalASRFailed: "Preparing local ASR failed: %@",
+        .serviceCheckingModel: "Checking local speech service (%@)…",
+        .serviceAutoSetupHint: "Checks, downloads, and warms up %@ automatically on launch — no CLI setup required.",
+        .serviceReadyDetail: "Local speech service ready: %@",
+        .serviceReadyBadge: "Local ASR ready · %@",
+        .serviceRetrySetup: "Retry setup",
+        .serviceFailedBadge: "Local ASR unavailable: %@",
+        .serviceSwitchToSenseVoice: "Switch to lightweight SenseVoiceSmall (230 MB)",
+        .senseVoiceFailureHint: "No login or CLI tools required. Check your network and click Retry setup; the built-in downloader automatically falls back across ModelScope, HF-Mirror, Hugging Face, and GitHub Release with resume support.",
         .llmPostProcessOff: "Translate / format / Prompt compile is off",
         .configureLLMFirst: "Configure the LLM API URL and model name first",
         .connectingTranslation: "Connecting to translation model…",
@@ -1258,6 +1303,7 @@ enum L10n {
         .cancelOptimize: "Prompt の最適化をキャンセル",
         .cancelRoute: "スマートルートをキャンセル",
         .outputLanguage: "出力言語",
+        .resetOutputLanguages: "原文のみに戻す",
         .promptOptimize: "Prompt を最適化",
         .targetAgent: "対象 Agent",
         .moreOutputOptions: "その他の出力設定",
@@ -1340,10 +1386,16 @@ enum L10n {
         .streamingDuplexCaption: "録音中に PCM を送り、WebSocket を優先して字幕のように表示します。",
         .asrIntegrated: "統合 · デバイス上",
         .asrAPI: "API · OpenAI 互換",
-        .asrIntegratedCaption: "既定は WhisperKit による端末内処理。Qwen3-ASR は MLX モデルが必要で、ASR API サーバーは不要です。",
+        .asrIntegratedCaption: "既定で SenseVoiceSmall int8（約 230 MB・CPU 高速推論）を使用し、ミラー自動切替・レジューム・SHA-256 検証に対応します。Qwen3-ASR と WhisperKit は上位エンジンとして選択できます。",
         .asrAPICaption: "oMLX またはリモートの OpenAI 互換 /v1/audio/transcriptions に接続します。",
-        .engineQwenCaption: "Python 不要の Swift 製 MLX 推論。ダウンロード済みの Qwen3-ASR MLX フォルダを選択します。",
-        .engineWhisperCaption: "WhisperKit / Core ML を使い、選択したモデルを端末内にダウンロードしてキャッシュします。",
+        .engineSenseVoiceLabel: "SenseVoiceSmall int8（既定軽量 · 230 MB）",
+        .engineSenseVoiceCaption: "sherpa-onnx による非自己回帰モデル（CPU で約 100–300 ms）。中国語・英語・広東語・日本語・韓国語と句読点に対応します。",
+        .engineQwenLabel: "Qwen3-ASR 0.6B（上位高精度 · 850 MB）",
+        .engineWhisperLabel: "WhisperKit（上位多言語 · Core ML）",
+        .engineQwenCaption: "上位エンジン：Swift 製 MLX GPU 推論（約 850 MB）。初回利用時に自動ダウンロード・トークナイザ生成を行います。",
+        .engineWhisperCaption: "上位エンジン：特定の Whisper モデルを使いたい場合向けの WhisperKit / Core ML 構成です。",
+        .senseVoiceDownloadCaption: "取得元優先順位：ModelScope → HF-Mirror → Hugging Face → GitHub Release。HTTP Range によるレジュームと SHA-256 検証に対応します。",
+        .senseVoiceStorageCaption: "ローカルモデル保存先：%@",
         .llmDisabled: "オフ",
         .llmAPI: "API",
         .llmDisabledCaption: "ASR 原文のみを出力し、翻訳・整理・Prompt 作成は行いません。",
@@ -1464,6 +1516,14 @@ enum L10n {
         .apiNoLocalModel: "API モードではローカル ASR モデルは不要です",
         .preparingLocalASR: "ローカル ASR モデルを準備中…",
         .prepareLocalASRFailed: "ローカル ASR の準備に失敗：%@",
+        .serviceCheckingModel: "ローカル音声サービスを確認中（%@）…",
+        .serviceAutoSetupHint: "起動後に %@ を自動で確認・ダウンロード・ウォームアップします。CLI の手動設定は不要です。",
+        .serviceReadyDetail: "ローカル音声サービスの準備が完了しました：%@",
+        .serviceReadyBadge: "ローカル音声準備完了 · %@",
+        .serviceRetrySetup: "再試行",
+        .serviceFailedBadge: "ローカル音声未準備：%@",
+        .serviceSwitchToSenseVoice: "軽量エンジン（SenseVoiceSmall 230 MB）に切替",
+        .senseVoiceFailureHint: "ログインやコマンドラインツールは不要です。ネットワークを確認して「再試行」を押すと、ModelScope / HF-Mirror / Hugging Face / GitHub Release を自動で切り替え、途中から再開します。",
         .llmPostProcessOff: "翻訳・整理・Prompt 作成はオフです",
         .configureLLMFirst: "先に LLM API の URL とモデル名を設定してください",
         .connectingTranslation: "翻訳モデルに接続中…",

@@ -33,7 +33,8 @@ struct VADConfig: Sendable {
     var sampleRate: Int = 16_000
 }
 
-/// Prefer CoreML when `~/Documents/VibeVoiceOSS/Models/SileroVAD/silero_vad.mlmodelc` exists.
+/// Prefer CoreML when `silero_vad.mlmodelc` / `silero_vad.mlpackage` exists in the
+/// user directory or bundled inside `Contents/Resources/SileroVAD`.
 final class VADService: @unchecked Sendable {
     private let config: VADConfig
     private let lock = NSLock()
@@ -42,6 +43,7 @@ final class VADService: @unchecked Sendable {
     private var model: MLModel?
     private(set) var usesCoreML = false
     private(set) var modelDirectory: URL
+    private let bundledModelDirectory: URL?
 
     // Silero v5 recurrent state (LSTM h/c) + 64-sample context carried across 512-sample chunks.
     private static let contextSamples = 64
@@ -62,39 +64,71 @@ final class VADService: @unchecked Sendable {
             .appendingPathComponent("Documents/VibeVoiceOSS/Models/SileroVAD", isDirectory: true)
     }
 
+    static var bundledModelDirectory: URL? {
+        Bundle.main.resourceURL?.appendingPathComponent("SileroVAD", isDirectory: true)
+    }
+
+    private static func resolveCoreMLModel(
+        in directory: URL,
+        bundledDirectory: URL?
+    ) -> (url: URL, isCompiled: Bool)? {
+        let fm = FileManager.default
+        let searchRoots = [directory] + (bundledDirectory.map { [$0] } ?? [])
+        for root in searchRoots {
+            let compiled = root.appendingPathComponent("silero_vad.mlmodelc", isDirectory: true)
+            if fm.fileExists(atPath: compiled.path) {
+                return (compiled, true)
+            }
+            let package = root.appendingPathComponent("silero_vad.mlpackage", isDirectory: true)
+            if fm.fileExists(atPath: package.path) {
+                return (package, false)
+            }
+        }
+        return nil
+    }
+
     /// Which backend `load()` would pick, without loading anything, so Settings can
     /// tell the user they are on the degraded detector before a session starts.
-    static func availableBackend(in directory: URL = VADService.defaultModelDirectory) -> Backend {
-        let manager = FileManager.default
-        let compiled = directory.appendingPathComponent("silero_vad.mlmodelc", isDirectory: true)
-        let package = directory.appendingPathComponent("silero_vad.mlpackage", isDirectory: true)
-        let hasModel = manager.fileExists(atPath: compiled.path)
-            || manager.fileExists(atPath: package.path)
-        return hasModel ? .sileroCoreML : .energy
+    static func availableBackend(
+        in directory: URL = VADService.defaultModelDirectory,
+        bundledDirectory: URL? = VADService.bundledModelDirectory
+    ) -> Backend {
+        resolveCoreMLModel(in: directory, bundledDirectory: bundledDirectory) != nil
+            ? .sileroCoreML
+            : .energy
     }
 
-    init(config: VADConfig = VADConfig(), modelDirectory: URL = VADService.defaultModelDirectory) {
+    init(
+        config: VADConfig = VADConfig(),
+        modelDirectory: URL = VADService.defaultModelDirectory,
+        bundledModelDirectory: URL? = VADService.bundledModelDirectory
+    ) {
         self.config = config
         self.modelDirectory = modelDirectory
+        self.bundledModelDirectory = bundledModelDirectory
     }
 
-    /// Load CoreML Silero, or bootstrap the Silero-windowed energy backend when CoreML is absent.
+    /// Load CoreML Silero (user override first, then bundled copy), or fall back to energy VAD.
     func load() throws {
+        let alreadyLoaded = lock.withLock { model != nil && usesCoreML }
+        if alreadyLoaded {
+            reset()
+            return
+        }
+
         let fm = FileManager.default
         try fm.createDirectory(at: modelDirectory, withIntermediateDirectories: true)
 
-        let compiled = modelDirectory.appendingPathComponent("silero_vad.mlmodelc", isDirectory: true)
-        let package = modelDirectory.appendingPathComponent("silero_vad.mlpackage", isDirectory: true)
         let marker = modelDirectory.appendingPathComponent("USE_ENERGY_VAD")
 
-        if fm.fileExists(atPath: compiled.path) || fm.fileExists(atPath: package.path) {
-            let url: URL
-            if fm.fileExists(atPath: compiled.path) {
-                url = compiled
-            } else {
-                url = try MLModel.compileModel(at: package)
-            }
+        if let resolved = Self.resolveCoreMLModel(
+            in: modelDirectory,
+            bundledDirectory: bundledModelDirectory
+        ) {
             do {
+                let url = resolved.isCompiled
+                    ? resolved.url
+                    : try MLModel.compileModel(at: resolved.url)
                 model = try MLModel(contentsOf: url)
                 usesCoreML = true
                 resetSileroStateLocked()
@@ -112,7 +146,7 @@ final class VADService: @unchecked Sendable {
             }
         } else {
             SpeechPipelineLog.vad.warning(
-                "Silero mlmodelc missing at \(compiled.path, privacy: .public)"
+                "Silero CoreML model missing in \(self.modelDirectory.path, privacy: .public) and bundled resources"
             )
         }
 

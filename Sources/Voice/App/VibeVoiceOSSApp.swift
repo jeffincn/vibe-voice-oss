@@ -135,7 +135,9 @@ private struct MenuPanel: View {
             default: return L10n.t(.cancelTranscribe)
             }
         }
-        return appState.phase == .recording ? L10n.t(.stopAndTranscribe) : L10n.t(.startRecording)
+        return (appState.phase == .recording || appState.isVoicePipelineActive)
+            ? L10n.t(.stopAndTranscribe)
+            : L10n.t(.startRecording)
     }
 
     private var shortcutHint: String {
@@ -153,11 +155,21 @@ private struct MenuPanel: View {
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
 
+                if settings.asrBackend == .integrated {
+                    localServiceStatusRow
+                }
+
                 if !appState.pasteAccess.canInsert && !appState.phase.isBusy {
-                    Button(L10n.t(.openAccessibilitySettings)) {
-                        PasteService.openAccessibilitySettings()
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label(L10n.t(.pastePermissionHelp), systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button(L10n.t(.openAccessibilitySettings)) {
+                            PasteService.openAccessibilitySettings()
+                        }
+                        .buttonStyle(.link)
                     }
-                    .buttonStyle(.link)
                 }
 
                 primaryActionButton
@@ -168,29 +180,32 @@ private struct MenuPanel: View {
             VStack(alignment: .leading, spacing: 10) {
                 menuPickerRow(L10n.t(.outputLanguage), systemImage: "globe") {
                     Menu {
-                    Text(L10n.t(.outputLanguageCombinationCaption))
+                        Text(L10n.t(.outputLanguageCombinationCaption))
                         Divider()
-                        Button {
-                            settings.setIncludeOriginalOutput(!settings.includeOriginalOutput)
-                        } label: {
-                            Label(
-                                "原文（不翻译）",
-                                systemImage: settings.includeOriginalOutput
-                                    ? "checkmark.circle.fill"
-                                    : "circle"
+                        Toggle(
+                            TargetLanguage.none.label,
+                            isOn: Binding(
+                                get: { settings.includeOriginalOutput },
+                                set: { settings.setIncludeOriginalOutput($0) }
                             )
-                        }
+                        )
+                        .disabled(settings.includeOriginalOutput && settings.targetLanguages.isEmpty)
                         ForEach(TargetLanguage.translationOptions) { language in
                             let selected = settings.isTargetLanguageSelected(language)
-                            Button {
-                                settings.setTargetLanguageSelected(language, selected: !selected)
-                            } label: {
-                                Label(
-                                    language.label,
-                                    systemImage: selected ? "checkmark.circle.fill" : "circle"
+                            Toggle(
+                                language.label,
+                                isOn: Binding(
+                                    get: { settings.isTargetLanguageSelected(language) },
+                                    set: { settings.setTargetLanguageSelected(language, selected: $0) }
                                 )
-                            }
+                            )
                             .disabled(!selected && !settings.canSelectMoreTargetLanguages)
+                        }
+                        if !settings.targetLanguages.isEmpty {
+                            Divider()
+                            Button(L10n.t(.resetOutputLanguages)) {
+                                settings.clearTargetLanguages()
+                            }
                         }
                     }
                     label: {
@@ -208,11 +223,13 @@ private struct MenuPanel: View {
                         Divider()
                         ForEach(settings.roleProfiles) { role in
                             let selected = settings.isRoleSelected(role)
-                            Button {
-                                settings.setRoleSelected(role, selected: !selected)
-                            } label: {
-                                Label(role.name, systemImage: selected ? "checkmark.circle.fill" : role.symbol)
-                            }
+                            Toggle(
+                                role.name,
+                                isOn: Binding(
+                                    get: { settings.isRoleSelected(role) },
+                                    set: { settings.setRoleSelected(role, selected: $0) }
+                                )
+                            )
                             .disabled(!selected && !settings.canSelectMoreRoles())
                         }
                         Divider()
@@ -457,15 +474,65 @@ private struct MenuPanel: View {
         .onAppear { appState.refreshPasteAccess() }
     }
 
+    @ViewBuilder
+    private var localServiceStatusRow: some View {
+        switch appState.localServiceStatus {
+        case .idle:
+            EmptyView()
+        case let .checking(message), let .downloading(message), let .installing(message):
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(message)
+                        .font(.system(size: 11))
+                        .foregroundStyle(AppChrome.muted)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button(L10n.t(.cancel)) {
+                        appState.cancelLocalASRModelPreparation()
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11))
+                }
+                if let progress = appState.localServiceProgress {
+                    ProgressView(value: progress)
+                        .progressViewStyle(.linear)
+                }
+            }
+        case let .ready(modelName):
+            Label(L10n.t(.serviceReadyBadge, modelName), systemImage: "checkmark.circle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(.green)
+        case let .failed(message):
+            VStack(alignment: .leading, spacing: 2) {
+                Label(L10n.t(.serviceFailedBadge, message), systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) {
+                    Button(L10n.t(.serviceRetrySetup)) {
+                        appState.prepareLocalASRModel()
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11))
+                    if settings.integratedASREngine != .senseVoiceOnnx {
+                        Button(L10n.t(.serviceSwitchToSenseVoice)) {
+                            appState.switchToLightweightSenseVoice()
+                        }
+                        .buttonStyle(.link)
+                        .font(.system(size: 11))
+                    }
+                }
+            }
+        }
+    }
+
     private var primaryActionButton: some View {
         Button {
-            if isBusyCancelable {
-                appState.cancelTranscription()
-            } else if appState.phase == .recording {
-                appState.finishRecording()
-            } else {
-                Task { await appState.beginRecording() }
-            }
+            appState.handlePrimaryMenuAction()
         } label: {
             Text(primaryTitle)
                 .font(.system(size: 13, weight: .semibold))

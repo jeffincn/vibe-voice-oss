@@ -69,8 +69,15 @@ enum PasteService {
         else { throw PasteError.targetUnavailable }
 
         try Task.checkCancellation()
-        if !application.isActive { application.activate() }
-        try await Task.sleep(for: method == .accessibility ? .milliseconds(150) : .milliseconds(420))
+        if !application.isActive {
+            application.activate()
+            var waited = 0
+            while !application.isActive && waited < 450 {
+                try await Task.sleep(for: .milliseconds(30))
+                waited += 30
+            }
+        }
+        try await Task.sleep(for: .milliseconds(60))
         // A global Cmd+V must never be sent to a different app if activation failed.
         guard application.isActive else { throw PasteError.targetUnavailable }
         if method == .accessibility, insertUsingAccessibility(text, processIdentifier: processIdentifier) {
@@ -82,7 +89,7 @@ enum PasteService {
         return dispatched
     }
 
-    /// Try CGEvent Cmd+V first; fall back to AppleScript System Events keystroke.
+    /// Try AX Edit->Paste menu first, then CGEvent Cmd+V, then AppleScript System Events keystroke.
     @MainActor
     private static func insertIntoPasteboardTarget(_ text: String, target: NSRunningApplication) async throws -> TextInsertionMethod {
         let pasteboard = NSPasteboard.general
@@ -95,30 +102,36 @@ enum PasteService {
 
         // CGEvent.post returns nothing and is silently dropped when the process
         // lacks post-event access, so this path used to report success on a paste
-        // that never happened. Ask first, and go straight to AppleScript if not.
+        // that never happened. Ask first, and prefer direct AX menu dispatch when trusted.
         try Task.checkCancellation()
         guard target.isActive else { throw PasteError.targetUnavailable }
-        if CGPreflightPostEventAccess(), let method = try? postCmdV() {
+
+        if AXIsProcessTrusted(), pasteUsingAccessibilityMenu(processIdentifier: target.processIdentifier) {
+            try? await Task.sleep(for: .milliseconds(800))
+            restoreIfUnchanged(snapshot: snapshot, expected: text)
+            return .pasteboard
+        }
+
+        if CGPreflightPostEventAccess(), let method = try? await postCmdV() {
             try? await Task.sleep(for: .milliseconds(800))
             restoreIfUnchanged(snapshot: snapshot, expected: text)
             return method
         }
 
-        guard AXIsProcessTrusted() else { throw PasteError.accessibilityDenied }
-        if let method = try? appleScriptCmdV() {
+        if AXIsProcessTrusted(), let method = try? appleScriptCmdV() {
             try? await Task.sleep(for: .milliseconds(800))
             restoreIfUnchanged(snapshot: snapshot, expected: text)
             return method
         }
 
-        throw PasteError.cannotCreateEvent
+        throw AXIsProcessTrusted() ? PasteError.cannotCreateEvent : PasteError.accessibilityDenied
     }
 
     /// Simulate Cmd+V via CGEvent.
     @MainActor
-    private static func postCmdV() throws -> TextInsertionMethod {
+    private static func postCmdV() async throws -> TextInsertionMethod {
         let key = virtualKey(for: "v") ?? Self.usKeyCodeV
-        guard let source = CGEventSource(stateID: .combinedSessionState),
+        guard let source = CGEventSource(stateID: .privateState) ?? CGEventSource(stateID: .hidSystemState),
               let keyDown = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true),
               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false) else {
             throw PasteError.cannotCreateEvent
@@ -126,6 +139,7 @@ enum PasteService {
         keyDown.flags = .maskCommand
         keyUp.flags = .maskCommand
         keyDown.post(tap: .cgSessionEventTap)
+        try? await Task.sleep(for: .milliseconds(15))
         keyUp.post(tap: .cgSessionEventTap)
         return .pasteboard
     }
@@ -200,6 +214,7 @@ enum PasteService {
     /// Web editors can acknowledge AXSelectedText without updating their document.
     private static let pasteboardOnlyBundleIDs: Set<String> = [
         "com.anthropic.claudefordesktop", // Claude including the Code tab
+        "com.google.antigravity",
         "com.mitchellh.ghostty",
         "com.apple.Terminal",
         "com.googlecode.iterm2",
@@ -238,6 +253,115 @@ enum PasteService {
         return FileManager.default.fileExists(atPath: framework.path)
     }
 
+    static func isPlainPasteMenuShortcut(cmdChar: String?, modifiers: Int?, enabled: Bool?) -> Bool {
+        guard let cmdChar, cmdChar.lowercased() == "v" else { return false }
+        // In AXMenuItemCmdModifiers: 0 = Command only; Shift=1, Option=2, Control=4, NoCmd=8.
+        guard (modifiers ?? 0) == 0 else { return false }
+        return enabled ?? true
+    }
+
+    @MainActor
+    private static func pasteUsingAccessibilityMenu(processIdentifier: pid_t) -> Bool {
+        let application = AXUIElementCreateApplication(processIdentifier)
+        var menuBarRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(application, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
+              let menuBarRef,
+              CFGetTypeID(menuBarRef) == AXUIElementGetTypeID() else {
+            return false
+        }
+        let menuBar = unsafeDowncast(menuBarRef, to: AXUIElement.self)
+        var topMenusRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(menuBar, kAXChildrenAttribute as CFString, &topMenusRef) == .success,
+              let topMenus = topMenusRef as? [AXUIElement] else {
+            return false
+        }
+
+        for menuBarItem in topMenus {
+            var submenusRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(menuBarItem, kAXChildrenAttribute as CFString, &submenusRef) == .success,
+                  let submenus = submenusRef as? [AXUIElement],
+                  let submenu = submenus.first else {
+                continue
+            }
+            var itemsRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(submenu, kAXChildrenAttribute as CFString, &itemsRef) == .success,
+                  let items = itemsRef as? [AXUIElement] else {
+                continue
+            }
+            for item in items {
+                var cmdCharRef: CFTypeRef?
+                var modifiersRef: CFTypeRef?
+                var enabledRef: CFTypeRef?
+                AXUIElementCopyAttributeValue(item, kAXMenuItemCmdCharAttribute as CFString, &cmdCharRef)
+                AXUIElementCopyAttributeValue(item, kAXMenuItemCmdModifiersAttribute as CFString, &modifiersRef)
+                AXUIElementCopyAttributeValue(item, kAXEnabledAttribute as CFString, &enabledRef)
+
+                let cmdChar = cmdCharRef as? String
+                let modifiers = (modifiersRef as? NSNumber)?.intValue
+                let enabled = (enabledRef as? NSNumber)?.boolValue
+                guard isPlainPasteMenuShortcut(cmdChar: cmdChar, modifiers: modifiers, enabled: enabled) else {
+                    continue
+                }
+                if AXUIElementPerformAction(item, kAXPressAction as CFString) == .success {
+                    log.info("Paste dispatched via AX Edit->Paste menu")
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    struct FocusedTextState: Equatable {
+        let characterCount: Int?
+        let value: String?
+        let selectedLocation: Int?
+        let selectedLength: Int?
+    }
+
+    static func didAccessibilityInsertMutate(
+        text: String,
+        before: FocusedTextState?,
+        after: FocusedTextState?
+    ) -> Bool {
+        guard !text.isEmpty else { return true }
+        guard let before, let after else { return false }
+        return before != after
+    }
+
+    private static func readFocusedTextState(_ element: AXUIElement) -> FocusedTextState? {
+        var countRef: CFTypeRef?
+        let countStatus = AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &countRef)
+        let characterCount = countStatus == .success ? (countRef as? NSNumber)?.intValue : nil
+
+        var valueRef: CFTypeRef?
+        let valueStatus = AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &valueRef)
+        let value = valueStatus == .success ? (valueRef as? String) : nil
+
+        var rangeRef: CFTypeRef?
+        var selectedLocation: Int?
+        var selectedLength: Int?
+        if AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+           let rangeRef,
+           CFGetTypeID(rangeRef) == AXValueGetTypeID() {
+            let axValue = unsafeDowncast(rangeRef, to: AXValue.self)
+            var range = CFRange()
+            if AXValueGetValue(axValue, .cfRange, &range) {
+                selectedLocation = range.location
+                selectedLength = range.length
+            }
+        }
+
+        guard characterCount != nil || value != nil || selectedLocation != nil else {
+            return nil
+        }
+        return FocusedTextState(
+            characterCount: characterCount,
+            value: value,
+            selectedLocation: selectedLocation,
+            selectedLength: selectedLength
+        )
+    }
+
     @MainActor
     private static func insertUsingAccessibility(_ text: String, processIdentifier: pid_t) -> Bool {
         let application = AXUIElementCreateApplication(processIdentifier)
@@ -256,12 +380,34 @@ enum PasteService {
         }
 
         let focusedElement = unsafeDowncast(focusedValue, to: AXUIElement.self)
+
+        var roleRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(focusedElement, kAXRoleAttribute as CFString, &roleRef) == .success,
+           let role = roleRef as? String,
+           role == "AXWebArea" {
+            return false
+        }
+        var domRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(focusedElement, "AXDOMIdentifier" as CFString, &domRef) == .success,
+           let domID = domRef as? String,
+           !domID.isEmpty {
+            return false
+        }
+
+        let before = readFocusedTextState(focusedElement)
         let insertStatus = AXUIElementSetAttributeValue(
             focusedElement,
             kAXSelectedTextAttribute as CFString,
             text as CFTypeRef
         )
-        return insertStatus == .success
+        guard insertStatus == .success else { return false }
+
+        let after = readFocusedTextState(focusedElement)
+        guard didAccessibilityInsertMutate(text: text, before: before, after: after) else {
+            log.info("AXSelectedText could not verify focused element change; falling back to pasteboard")
+            return false
+        }
+        return true
     }
 
     private static func restoreIfUnchanged(snapshot: PasteboardSnapshot, expected: String) {

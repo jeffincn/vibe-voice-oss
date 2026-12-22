@@ -27,6 +27,13 @@ final class AudioCaptureService: @unchecked Sendable {
 
     private var engine = AVAudioEngine()
     private let sessionLock = NSLock()
+    /// Guards cancellation state only — never held across AVAudioEngine or CoreAudio HAL calls.
+    private let cancelLock = NSLock()
+    private var cancelGeneration: UInt64 = 0
+    private let teardownQueue = DispatchQueue(
+        label: "app.vibevoice.oss.pipeline-teardown",
+        qos: .userInitiated
+    )
 
     /// Owns `converter` and the handler snapshot.
     ///
@@ -64,6 +71,10 @@ final class AudioCaptureService: @unchecked Sendable {
     var isVoiceProcessingEnabled: Bool { voiceProcessing.isEnabled }
     var voiceProcessingError: String? { voiceProcessing.lastErrorDescription }
 
+    private func isStartActive(_ token: UInt64) -> Bool {
+        cancelLock.withLock { cancelGeneration == token }
+    }
+
     func start(deviceUID: String = "", enableVoiceProcessing: Bool = true) async throws {
         preferVoiceProcessing = enableVoiceProcessing
         AudioInputDevices.ensureDeviceChangeSubscription()
@@ -71,25 +82,35 @@ final class AudioCaptureService: @unchecked Sendable {
             throw AudioCaptureServiceError.microphoneDenied
         }
 
+        let startToken = cancelLock.withLock { cancelGeneration }
         let requestedName = deviceUID.isEmpty ? "系统默认麦克风" : deviceUID
 
         // Same stale-HAL defense as AudioRecorder: re-resolve a live AudioDeviceID
         // on each attempt and retry binds that hit a dead handle after USB replug.
         var lastError: Error?
         for attempt in 0..<3 {
+            if !isStartActive(startToken) {
+                throw CancellationError()
+            }
             if attempt > 0 {
                 try? await Task.sleep(for: .milliseconds(300))
+                if !isStartActive(startToken) {
+                    throw CancellationError()
+                }
             }
             guard let device = AudioInputDevices.resolveLive(uid: deviceUID) else {
                 lastError = AudioInputDeviceError.unavailable(requestedName)
                 continue
             }
             do {
-                try await startSession(device: device)
+                try await startSession(device: device, startToken: startToken)
                 return
             } catch {
                 lastError = error
                 sessionLock.withLock { tearDownEngineLocked() }
+                if !isStartActive(startToken) || error is CancellationError {
+                    break
+                }
             }
         }
         restoreSystemInputRoute()
@@ -106,21 +127,27 @@ final class AudioCaptureService: @unchecked Sendable {
         AudioInputDevices.restoreInputRoute(preserved)
     }
 
-    private func startSession(device: AudioInputDevice) async throws {
+    private func startSession(device: AudioInputDevice, startToken: UInt64) async throws {
+        guard isStartActive(startToken) else { throw CancellationError() }
         let preservedOutput = AudioInputDevices.captureOutputRoute()
+        let currentDefault = AudioInputDevices.defaultInputDeviceID()
+        let needsDefaultSwitch = currentDefault != device.id
         // Only on the first switch of a session — a retry must not record the device we
         // just selected ourselves as the one to put back.
         sessionLock.withLock {
-            if preservedInputDeviceID == nil {
-                preservedInputDeviceID = AudioInputDevices.defaultInputDeviceID()
+            if needsDefaultSwitch && preservedInputDeviceID == nil {
+                preservedInputDeviceID = currentDefault
             }
             sessionInputDevice = device
         }
-        _ = AudioInputDevices.setDefaultInputDevice(device.id)
-        // Restoring headphones can flip a BT mic back to the built-in default — re-pin.
-        reassertSessionInput(afterOutputRestore: preservedOutput)
+        if needsDefaultSwitch {
+            _ = AudioInputDevices.setDefaultInputDevice(device.id)
+            // Restoring headphones can flip a BT mic back to the built-in default — re-pin.
+            reassertSessionInput(afterOutputRestore: preservedOutput)
+        }
 
         let generation: Int = try sessionLock.withLock {
+            guard isStartActive(startToken) else { throw CancellationError() }
             tearDownEngineLocked()
             try bindInputDeviceLocked(device)
             activeDeviceName = device.name
@@ -131,8 +158,10 @@ final class AudioCaptureService: @unchecked Sendable {
             deviceName: device.name,
             expectedGeneration: generation
         )
+        guard isStartActive(startToken) else { throw CancellationError() }
 
         try sessionLock.withLock {
+            guard isStartActive(startToken) else { throw CancellationError() }
             guard generation == engineGeneration else {
                 throw AudioCaptureServiceError.invalidInputFormat(device: device.name)
             }
@@ -170,16 +199,23 @@ final class AudioCaptureService: @unchecked Sendable {
                 throw error
             }
 
-            // engine.start() often rebinds the AU to the system default — force the
-            // Settings selection again, then put headphones back without losing the mic.
-            try bindInputDeviceLocked(device)
-            reassertSessionInputLocked(afterOutputRestore: preservedOutput)
-            routeRestoreGeneration += 1
-            let restoreGeneration = routeRestoreGeneration
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(350))
-                guard restoreGeneration == self.routeRestoreGeneration else { return }
-                self.reassertSessionInput(afterOutputRestore: preservedOutput)
+            guard isStartActive(startToken) else {
+                tearDownEngineLocked()
+                throw CancellationError()
+            }
+
+            if needsDefaultSwitch {
+                // engine.start() often rebinds the AU to the system default — force the
+                // Settings selection again, then put headphones back without losing the mic.
+                try bindInputDeviceLocked(device)
+                reassertSessionInputLocked(afterOutputRestore: preservedOutput)
+                routeRestoreGeneration += 1
+                let restoreGeneration = routeRestoreGeneration
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(350))
+                    guard restoreGeneration == self.routeRestoreGeneration else { return }
+                    self.reassertSessionInput(afterOutputRestore: preservedOutput)
+                }
             }
 
             SpeechPipelineLog.capture.info(
@@ -189,14 +225,30 @@ final class AudioCaptureService: @unchecked Sendable {
     }
 
     func stop() {
-        sessionLock.withLock {
+        cancelLock.withLock { cancelGeneration &+= 1 }
+        // Clear handlers without blocking the caller (often @MainActor).
+        processingQueue.async { [weak self] in
+            self?.activeHandlers = Handlers()
+        }
+        // Never block the main thread waiting on sessionLock if startSession() is wedged
+        // inside CoreAudio HAL calls.
+        if sessionLock.try() {
             tearDownEngineLocked()
             sessionInputDevice = nil
+            sessionLock.unlock()
+            teardownQueue.async { [weak self] in
+                self?.restoreSystemInputRoute()
+            }
+        } else {
+            teardownQueue.async { [weak self] in
+                guard let self else { return }
+                self.sessionLock.withLock {
+                    self.tearDownEngineLocked()
+                    self.sessionInputDevice = nil
+                }
+                self.restoreSystemInputRoute()
+            }
         }
-        restoreSystemInputRoute()
-        // The tap is gone, so this drains what it already handed over and then drops the
-        // handlers — nothing from the finished session can reach the segmenter afterwards.
-        processingQueue.sync { activeHandlers = Handlers() }
         SpeechPipelineLog.capture.info("capture stopped")
     }
 

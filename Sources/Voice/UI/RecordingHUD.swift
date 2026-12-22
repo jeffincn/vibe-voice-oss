@@ -608,7 +608,7 @@ private struct RecordingHUDView: View {
 
     private func showsStopButton(phase: AppState.Phase) -> Bool {
         switch phase {
-        case .recording, .finalizing, .transcribing, .structuring, .translating, .optimizing:
+        case .recording, .finalizing, .transcribing, .structuring, .translating, .optimizing, .routing, .failed:
             true
         default:
             false

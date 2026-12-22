@@ -237,6 +237,7 @@ actor OverlappingWindowStreamingASRClient: StreamingASRClient {
 
     private var pcm16 = Data()
     private var committedBytes = 0
+    private var lastDecodedBytes = 0
     private var loopTask: Task<Void, Never>?
     private var stopped = false
     private var appendedFrames = 0
@@ -262,6 +263,7 @@ actor OverlappingWindowStreamingASRClient: StreamingASRClient {
     func start() {
         stopped = false
         committedBytes = 0
+        lastDecodedBytes = 0
         pcm16.removeAll(keepingCapacity: true)
         loopTask?.cancel()
         loopTask = Task { await self.captionLoop() }
@@ -320,7 +322,7 @@ actor OverlappingWindowStreamingASRClient: StreamingASRClient {
             let started = ContinuousClock.now
             await pass()
             let elapsed = ContinuousClock.now - started
-            let gap = min(Self.maxInterval, max(minInterval, elapsed))
+            let gap = min(Self.maxInterval, max(minInterval, elapsed / 2))
             try? await Task.sleep(for: gap)
         }
     }
@@ -339,15 +341,21 @@ actor OverlappingWindowStreamingASRClient: StreamingASRClient {
             """
         )
         guard !stopped, pcm16.count - committedBytes >= minPassBytes else { return }
+        guard pcm16.count != lastDecodedBytes else { return }
 
         if pcm16.count - committedBytes > maxOpenBytes {
             await commitHead()
+        }
+        // Safety cap so a failed/empty commit can never let decode latency grow unboundedly.
+        if pcm16.count - committedBytes > maxOpenBytes * 2 {
+            committedBytes = max(committedBytes, pcm16.count - keepBytes)
         }
 
         let openFrom = min(committedBytes, pcm16.count)
         guard let open = copyPCM(from: openFrom, to: pcm16.count),
               open.count >= minPassBytes else { return }
 
+        lastDecodedBytes = pcm16.count
         let started = ContinuousClock.now
         do {
             let text = try await transcribePCM(open)
@@ -452,14 +460,25 @@ actor OverlappingWindowStreamingASRClient: StreamingASRClient {
     }
 
     private func transcribePCM(_ pcm: Data) async throws -> String {
-        let wav = wavFromPCM16(pcm)
-        let text = try await client.transcribe(
-            wav: wav,
-            configuration: configuration,
-            streamResults: false,
-            onEvent: nil,
-            onUsage: { [onEvent] usage in onEvent(.usage(usage)) }
-        )
+        let text: String
+        if configuration.backend == .integrated,
+           configuration.integratedEngine == .senseVoiceOnnx || configuration.integratedEngine == .qwen3MLX {
+            let samples = samplesFromPCM16(pcm)
+            text = try await NativeASRClient.shared.transcribe(
+                samples: samples,
+                configuration: configuration,
+                priorContext: nil
+            ).text
+        } else {
+            let wav = wavFromPCM16(pcm)
+            text = try await client.transcribe(
+                wav: wav,
+                configuration: configuration,
+                streamResults: false,
+                onEvent: nil,
+                onUsage: { [onEvent] usage in onEvent(.usage(usage)) }
+            )
+        }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if Self.looksLikePromptHallucination(trimmed, prompt: configuration.prompt) {
             return ""
@@ -494,7 +513,7 @@ actor OverlappingWindowStreamingASRClient: StreamingASRClient {
             .joined()
     }
 
-    private func wavFromPCM16(_ pcm: Data) -> Data {
+    private func samplesFromPCM16(_ pcm: Data) -> [Float] {
         var samples = [Float](repeating: 0, count: pcm.count / 2)
         pcm.withUnsafeBytes { raw in
             let ints = raw.bindMemory(to: Int16.self)
@@ -502,6 +521,11 @@ actor OverlappingWindowStreamingASRClient: StreamingASRClient {
                 samples[index] = Float(Int16(littleEndian: ints[index])) / Float(Int16.max)
             }
         }
+        return samples
+    }
+
+    private func wavFromPCM16(_ pcm: Data) -> Data {
+        let samples = samplesFromPCM16(pcm)
         return WAVEncoder.encode(samples: samples, inputSampleRate: Double(WAVEncoder.outputSampleRate))
     }
 }

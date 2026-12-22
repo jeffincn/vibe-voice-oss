@@ -26,6 +26,8 @@ struct NativeASRSampleResult: Sendable {
 actor NativeASRClient {
     static let shared = NativeASRClient()
 
+    private var senseVoiceRecognizer: SenseVoiceRecognizer?
+    private var senseVoiceCacheKey = ""
     private var qwenModel: Qwen3ASRSTT?
     private var qwenModelPath = ""
     private var whisperKit: WhisperKit?
@@ -54,6 +56,12 @@ actor NativeASRClient {
         defer { try? FileManager.default.removeItem(at: audioURL.deletingLastPathComponent()) }
 
         switch configuration.integratedEngine {
+        case .senseVoiceOnnx:
+            guard let decoded = WAVEncoder.decodePCM16Mono(wav: wav, targetSampleRate: 16_000) else {
+                throw TranscriptionError.localRuntime("无法解码录音 WAV 数据。")
+            }
+            let recognizer = try await loadSenseVoice(configuration: configuration, waitForPreparation: true)
+            return try recognizer.transcribe(samples: decoded.samples, sampleRate: decoded.sampleRate)
         case .qwen3MLX:
             return try await transcribeWithQwen(audioURL: audioURL, configuration: configuration)
         case .whisperMLX:
@@ -61,15 +69,24 @@ actor NativeASRClient {
         }
     }
 
-    /// Transcribe in-memory 16 kHz mono Float samples with Qwen3-ASR (no temp WAV).
+    /// Transcribe in-memory 16 kHz mono Float samples with SenseVoiceSmall or Qwen3-ASR (no temp WAV).
     /// `priorContext` is previous transcript in the same session (helps continuity across VAD cuts).
     func transcribe(
         samples: [Float],
         configuration: TranscriptionConfiguration,
         priorContext: String? = nil
     ) async throws -> NativeASRSampleResult {
+        if configuration.integratedEngine == .senseVoiceOnnx {
+            let recognizer = try await loadSenseVoice(configuration: configuration, waitForPreparation: true)
+            let text = try recognizer.transcribe(samples: samples, sampleRate: 16_000)
+            return NativeASRSampleResult(
+                text: text,
+                language: SenseVoiceModelManifest.normalizedLanguage(configuration.language),
+                audioDuration: Double(samples.count) / 16_000.0
+            )
+        }
         guard configuration.integratedEngine == .qwen3MLX else {
-            throw TranscriptionError.localRuntime("样本转写仅支持 Qwen3-ASR。")
+            throw TranscriptionError.localRuntime("样本转写仅支持 SenseVoiceSmall 或 Qwen3-ASR。")
         }
         let stt = try await loadQwen(configuration: configuration)
         let prompt = recognitionPrompt(configuration)
@@ -99,10 +116,21 @@ actor NativeASRClient {
         )
     }
 
-    func checkRuntime(configuration: TranscriptionConfiguration) async throws {
+    @discardableResult
+    func checkRuntime(configuration: TranscriptionConfiguration) async throws -> String? {
         switch configuration.integratedEngine {
+        case .senseVoiceOnnx:
+            let directory = resolveSenseVoiceModelDirectory(configuration)
+            guard SenseVoiceModelManifest.hasExpectedFileSizes(in: directory) else {
+                throw TranscriptionError.localRuntime("尚未下载 SenseVoiceSmall int8 模型（约 230 MB），将自动通过国内镜像下载。")
+            }
+            _ = try await loadSenseVoice(configuration: configuration, waitForPreparation: true)
+            return directory.path
         case .qwen3MLX:
-            _ = try await loadQwen(configuration: configuration)
+            let directory = try resolveQwenModelDirectory(configuration)
+            let resolvedConfig = configuration.withIntegratedModelPath(directory.path)
+            _ = try await loadQwen(configuration: resolvedConfig, waitForPreparation: true)
+            return directory.path
         case .whisperMLX:
             let modelName = effectiveModel(configuration)
             guard !modelName.isEmpty else {
@@ -112,20 +140,72 @@ actor NativeASRClient {
             guard hasRequiredWhisperKitFiles(in: folder) else {
                 throw TranscriptionError.localRuntime("WhisperKit 模型尚未下载完整：\(modelName)。请点击「准备模型」下载或修复缓存。")
             }
-            _ = try await loadWhisperKit(configuration: configuration)
+            _ = try await loadWhisperKit(configuration: configuration, waitForPreparation: true)
+            return folder.path
         }
+    }
+
+    nonisolated static func effectiveQwenRepoID(_ configuration: TranscriptionConfiguration) -> String {
+        configuration.qwenModelRepo.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? AppSettings.defaultQwenModelRepo
+    }
+
+    /// Returns deduplicated candidate directories for a Qwen3-ASR MLX model in priority order:
+    /// 1. Explicitly configured path (if non-empty)
+    /// 2. Managed Hugging Face snapshot folder (`~/Documents/huggingface/models/<repoID>`)
+    /// 3. Legacy/manual folder (`~/Documents/VibeVoiceOSS/Models/<repoLastComponent>`)
+    nonisolated static func candidateQwenModelDirectories(
+        repoID: String,
+        configuredPath: String,
+        documentsDirectory: URL? = nil
+    ) -> [URL] {
+        let documents = documentsDirectory
+            ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Documents", isDirectory: true)
+        let effectiveRepo = repoID.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? AppSettings.defaultQwenModelRepo
+        let modelName = effectiveRepo.components(separatedBy: "/").last ?? "Qwen3-ASR"
+
+        var rawCandidates: [URL] = []
+        let trimmedPath = configuredPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedPath.isEmpty {
+            let expanded = (trimmedPath as NSString).expandingTildeInPath
+            rawCandidates.append(URL(fileURLWithPath: expanded, isDirectory: true))
+        }
+        rawCandidates.append(
+            documents.appendingPathComponent("huggingface/models/\(effectiveRepo)", isDirectory: true)
+        )
+        rawCandidates.append(
+            documents.appendingPathComponent("VibeVoiceOSS/Models/\(modelName)", isDirectory: true)
+        )
+
+        var seen = Set<String>()
+        var result: [URL] = []
+        for candidate in rawCandidates {
+            let standardized = candidate.standardizedFileURL.path
+            if seen.insert(standardized).inserted {
+                result.append(candidate.standardizedFileURL)
+            }
+        }
+        return result
     }
 
     nonisolated static func downloadGuidance(configuration: TranscriptionConfiguration) -> NativeASRDownloadGuidance {
         switch configuration.integratedEngine {
+        case .senseVoiceOnnx:
+            let dir = SenseVoiceModelManifest.defaultModelDirectory()
+            return NativeASRDownloadGuidance(
+                title: "SenseVoiceSmall int8 模型准备",
+                detail: "内置下载器优先走 ModelScope / HF-Mirror 国内源，失败时自动回退 Hugging Face / GitHub Release，支持断点续传与 SHA-256 校验。",
+                manualCommand: "mkdir -p \"\(dir.path)\" && curl -L -C - \"https://www.modelscope.cn/models/\(SenseVoiceModelManifest.modelScopeRepo)/resolve/master/\(SenseVoiceModelManifest.modelFilename)\" -o \"\(dir.path)/\(SenseVoiceModelManifest.modelFilename)\""
+            )
         case .qwen3MLX:
-            let repoID = configuration.qwenModelRepo.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-                ?? "mlx-community/Qwen3-ASR-0.6B-6bit"
+            let repoID = effectiveQwenRepoID(configuration)
             let modelName = repoID.components(separatedBy: "/").last ?? "Qwen3-ASR"
             let target = "~/Documents/VibeVoiceOSS/Models/\(modelName)"
             return NativeASRDownloadGuidance(
                 title: "Qwen3-ASR 模型准备",
-                detail: "会从 Hugging Face 下载 \(repoID)。公开模型通常无需登录；如果遇到 401/403 或 gated repo，请先在终端执行 `hf auth login`。",
+                detail: "会自动从 Hugging Face 下载 \(repoID) 并生成分词器配置。公开模型通常无需登录；如果遇到 401/403 或 gated repo，请先在终端执行 `hf auth login`。",
                 manualCommand: "hf download \(repoID) --local-dir \(target)"
             )
         case .whisperMLX:
@@ -134,7 +214,7 @@ actor NativeASRClient {
             let variant = whisperKitVariant(modelName)
             return NativeASRDownloadGuidance(
                 title: "WhisperKit 模型准备",
-                detail: "会从 Hugging Face 下载 argmaxinc/whisperkit-coreml 的 \(variant) 文件。公开模型通常无需登录；如果遇到授权错误，请先执行 `hf auth login`。",
+                detail: "会自动从 Hugging Face 下载 argmaxinc/whisperkit-coreml 的 \(variant) 文件。公开模型通常无需登录；如果遇到授权错误，请先执行 `hf auth login`。",
                 manualCommand: "hf download argmaxinc/whisperkit-coreml --include \"\(variant)/*\" --local-dir ~/Documents/huggingface/models/argmaxinc/whisperkit-coreml"
             )
         }
@@ -142,7 +222,8 @@ actor NativeASRClient {
 
     func prepareRuntime(
         configuration: TranscriptionConfiguration,
-        onProgress: (@Sendable (String) -> Void)? = nil
+        onProgress: (@Sendable (String) -> Void)? = nil,
+        onProgressFraction: (@Sendable (String, Double?) -> Void)? = nil
     ) async throws -> NativeASRPreparationResult {
         let key = Self.preparationTaskKey(configuration)
         if let existing = preparationTask {
@@ -155,9 +236,14 @@ actor NativeASRClient {
             _ = try? await existing.value
         }
 
+        let report: (@Sendable (String, Double?) -> Void) = { message, fraction in
+            onProgress?(message)
+            onProgressFraction?(message, fraction)
+        }
+
         let id = UUID()
         let task = Task {
-            try await self.performPreparation(configuration: configuration, onProgress: onProgress)
+            try await self.performPreparation(configuration: configuration, onProgress: report)
         }
         preparationTask = task
         preparationKey = key
@@ -190,6 +276,8 @@ actor NativeASRClient {
 
     nonisolated private static func preparationTaskKey(_ configuration: TranscriptionConfiguration) -> String {
         switch configuration.integratedEngine {
+        case .senseVoiceOnnx:
+            "sensevoice|\(configuration.normalizedHFEndpoint ?? "")"
         case .qwen3MLX:
             "qwen|\(configuration.qwenModelRepo)|\(configuration.normalizedHFEndpoint ?? "")"
         case .whisperMLX:
@@ -231,24 +319,93 @@ actor NativeASRClient {
 
     private func performPreparation(
         configuration: TranscriptionConfiguration,
-        onProgress: (@Sendable (String) -> Void)? = nil
+        onProgress: (@Sendable (String, Double?) -> Void)? = nil
     ) async throws -> NativeASRPreparationResult {
+        let textProgress: (@Sendable (String) -> Void)?
+        if let onProgress {
+            textProgress = { message in onProgress(message, nil) }
+        } else {
+            textProgress = nil
+        }
         switch configuration.integratedEngine {
+        case .senseVoiceOnnx:
+            let directory = resolveSenseVoiceModelDirectory(configuration)
+            onProgress?("正在检查本地 SenseVoiceSmall int8 模型…", nil)
+            if SenseVoiceModelManifest.hasValidModelFiles(in: directory) {
+                onProgress?("已找到本机 SenseVoiceSmall int8 模型，正在加载…", 1.0)
+            } else {
+                let downloader = ResumableModelDownloader()
+                let fileSpecs = SenseVoiceModelManifest.fileSpecs(hfEndpoint: configuration.normalizedHFEndpoint)
+                let totalAllBytes = fileSpecs.reduce(Int64(0)) { $0 + $1.expectedSize }
+                do {
+                    var completedBytes: Int64 = 0
+                    for spec in fileSpecs {
+                        try Task.checkCancellation()
+                        let baseBytes = completedBytes
+                        _ = try await downloader.downloadFile(
+                            spec,
+                            to: directory,
+                            onStatus: { message in
+                                onProgress?(message, nil)
+                            },
+                            onProgress: { snapshot in
+                                let overall = totalAllBytes > 0
+                                    ? Double(baseBytes + snapshot.bytesDownloaded) / Double(totalAllBytes)
+                                    : snapshot.fractionCompleted
+                                onProgress?(snapshot.formattedSummary, max(0, min(1, overall)))
+                            }
+                        )
+                        completedBytes += spec.expectedSize
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    onProgress?("直连镜像失败，正在回退到 GitHub Release 压缩包下载…", nil)
+                    try await downloader.downloadAndExtractTarBz2(
+                        archiveSpec: SenseVoiceModelManifest.archiveFallbackSpec(),
+                        requiredFiles: fileSpecs,
+                        to: directory,
+                        onStatus: { message in
+                            onProgress?(message, nil)
+                        },
+                        onProgress: { snapshot in
+                            onProgress?(snapshot.formattedSummary, snapshot.fractionCompleted)
+                        }
+                    )
+                }
+                onProgress?("正在加载 SenseVoiceSmall int8（CPU 轻量推理）…", 1.0)
+            }
+            let resolvedConfig = configuration.withIntegratedModelPath(directory.path)
+            _ = try await loadSenseVoice(configuration: resolvedConfig, waitForPreparation: false)
+            return NativeASRPreparationResult(
+                message: "本地 ASR 已就绪：\(SenseVoiceModelManifest.displayName)",
+                modelPath: directory.path
+            )
         case .qwen3MLX:
+            textProgress?("正在检查本地 Qwen3-ASR 模型…")
             let directory: URL
             let loadConfiguration: TranscriptionConfiguration
-            if let existingDirectory = try? qwenModelDirectory(configuration) {
+            if let existingDirectory = try? resolveQwenModelDirectory(configuration, onProgress: textProgress) {
                 directory = existingDirectory
-                loadConfiguration = configuration
-                onProgress?("已找到本机 Qwen3-ASR 模型：\(directory.lastPathComponent)，正在加载…")
-            } else {
-                directory = try await downloadQwenModel(configuration: configuration, onProgress: onProgress)
                 loadConfiguration = configuration.withIntegratedModelPath(directory.path)
-                onProgress?("正在加载 Qwen3-ASR \(directory.lastPathComponent)…")
+                textProgress?("已找到本机模型 \(directory.lastPathComponent)，正在加载并预热…")
+            } else {
+                let repoID = Self.effectiveQwenRepoID(configuration)
+                removeTruncatedQwenWeightsIfNeeded(repoID: repoID)
+                directory = try await downloadQwenModel(configuration: configuration, onProgress: textProgress)
+                if !Qwen3TokenizerSynthesizer.isValidTokenizerJSON(
+                    at: directory.appendingPathComponent("tokenizer.json")
+                ) {
+                    textProgress?("正在生成 Qwen3-ASR 分词器配置…")
+                    try Qwen3TokenizerSynthesizer.ensureTokenizerJSON(in: directory)
+                }
+                try validateQwenModelDirectory(directory)
+                loadConfiguration = configuration.withIntegratedModelPath(directory.path)
+                textProgress?("正在加载并预热 \(directory.lastPathComponent)…")
             }
-            _ = try await loadQwen(configuration: loadConfiguration)
+            _ = try await loadQwen(configuration: loadConfiguration, waitForPreparation: false)
             return NativeASRPreparationResult(
-                message: "Qwen3-ASR 模型已准备：\(directory.lastPathComponent)",
+                message: "本地 ASR 已就绪：\(directory.lastPathComponent)",
                 modelPath: directory.path
             )
         case .whisperMLX:
@@ -259,12 +416,15 @@ actor NativeASRClient {
             let hfEndpoint = configuration.normalizedHFEndpoint ?? Constants.defaultRemoteEndpoint
             if hasRequiredWhisperKitFiles(in: localFolder) {
                 folder = localFolder
-                onProgress?("已找到本机 WhisperKit \(modelName)，正在加载…")
+                textProgress?("已找到本机 WhisperKit \(modelName)，正在加载…")
             } else {
                 let variant = Self.whisperKitVariant(modelName)
-                folder = try await withDownloadRetries(onProgress: onProgress) {
+                folder = try await withDownloadRetries(onProgress: textProgress) {
                     try await WhisperKit.download(variant: variant, endpoint: hfEndpoint) { progress in
-                        onProgress?(Self.formatProgress(progress, prefix: "正在下载 WhisperKit \(modelName)"))
+                        onProgress?(
+                            Self.formatProgress(progress, prefix: "正在下载 WhisperKit \(modelName)"),
+                            progress.totalUnitCount > 0 ? progress.fractionCompleted : nil
+                        )
                     }
                 }
                 // A cancelled download can still return a folder with partial files.
@@ -274,7 +434,7 @@ actor NativeASRClient {
                         "WhisperKit \(modelName) 下载不完整，请重新点「准备模型」。"
                     )
                 }
-                onProgress?("WhisperKit \(modelName) 下载完成，正在加载…")
+                textProgress?("WhisperKit \(modelName) 下载完成，正在加载…")
             }
             let kit = try await WhisperKit(WhisperKitConfig(modelFolder: folder.path, load: true, download: false))
             whisperKit = kit
@@ -285,15 +445,18 @@ actor NativeASRClient {
             if streamingModel != modelName {
                 let streamFolder = localWhisperKitFolder(modelName: streamingModel)
                 if !hasRequiredWhisperKitFiles(in: streamFolder) {
-                    onProgress?("正在下载流式字幕模型 \(streamingModel)…")
+                    textProgress?("正在下载流式字幕模型 \(streamingModel)…")
                     let variant = Self.whisperKitVariant(streamingModel)
-                    _ = try await withDownloadRetries(onProgress: onProgress) {
+                    _ = try await withDownloadRetries(onProgress: textProgress) {
                         try await WhisperKit.download(variant: variant, endpoint: hfEndpoint) { progress in
-                            onProgress?(Self.formatProgress(progress, prefix: "下载流式模型 \(streamingModel)"))
+                            onProgress?(
+                                Self.formatProgress(progress, prefix: "下载流式模型 \(streamingModel)"),
+                                progress.totalUnitCount > 0 ? progress.fractionCompleted : nil
+                            )
                         }
                     }
                     try Task.checkCancellation()
-                    onProgress?("流式字幕模型 \(streamingModel) 已准备。")
+                    textProgress?("流式字幕模型 \(streamingModel) 已准备。")
                 }
             }
 
@@ -397,8 +560,59 @@ actor NativeASRClient {
         return kit
     }
 
-    private func loadQwen(configuration: TranscriptionConfiguration) async throws -> Qwen3ASRSTT {
-        let directory = try qwenModelDirectory(configuration)
+    private func resolveSenseVoiceModelDirectory(_ configuration: TranscriptionConfiguration) -> URL {
+        let trimmed = configuration.integratedModelPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            let candidate = URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath, isDirectory: true)
+            if SenseVoiceModelManifest.hasExpectedFileSizes(in: candidate) {
+                return candidate
+            }
+        }
+        return SenseVoiceModelManifest.defaultModelDirectory()
+    }
+
+    private func loadSenseVoice(
+        configuration: TranscriptionConfiguration,
+        waitForPreparation: Bool = true
+    ) async throws -> SenseVoiceRecognizer {
+        if waitForPreparation,
+           let existing = preparationTask,
+           preparationKey == Self.preparationTaskKey(configuration) {
+            _ = try await existing.value
+            if let senseVoiceRecognizer {
+                return senseVoiceRecognizer
+            }
+        }
+        let directory = resolveSenseVoiceModelDirectory(configuration)
+        let language = SenseVoiceModelManifest.normalizedLanguage(configuration.language)
+        let cacheKey = "\(directory.path)|\(language)"
+        if let senseVoiceRecognizer, senseVoiceCacheKey == cacheKey {
+            return senseVoiceRecognizer
+        }
+        guard SenseVoiceModelManifest.hasExpectedFileSizes(in: directory) else {
+            throw TranscriptionError.localRuntime(
+                "尚未下载 SenseVoiceSmall int8 模型：\(directory.path)。请点击「准备模型」自动下载。"
+            )
+        }
+        let recognizer = try SenseVoiceRecognizer(modelDirectory: directory, language: language)
+        senseVoiceRecognizer = recognizer
+        senseVoiceCacheKey = cacheKey
+        return recognizer
+    }
+
+    private func loadQwen(
+        configuration: TranscriptionConfiguration,
+        waitForPreparation: Bool = true
+    ) async throws -> Qwen3ASRSTT {
+        if waitForPreparation,
+           let existing = preparationTask,
+           preparationKey == Self.preparationTaskKey(configuration) {
+            _ = try await existing.value
+            if let qwenModel {
+                return qwenModel
+            }
+        }
+        let directory = try resolveQwenModelDirectory(configuration)
         let path = directory.path
         if let qwenModel, qwenModelPath == path {
             return qwenModel
@@ -415,7 +629,19 @@ actor NativeASRClient {
         }
     }
 
-    private func loadWhisperKit(configuration: TranscriptionConfiguration) async throws -> WhisperKit {
+    private func loadWhisperKit(
+        configuration: TranscriptionConfiguration,
+        waitForPreparation: Bool = true
+    ) async throws -> WhisperKit {
+        if waitForPreparation,
+           let existing = preparationTask,
+           preparationKey == Self.preparationTaskKey(configuration) {
+            _ = try await existing.value
+            let modelName = effectiveModel(configuration)
+            if let whisperKit, whisperModel == modelName {
+                return whisperKit
+            }
+        }
         let modelName = effectiveModel(configuration)
         if let whisperKit, whisperModel == modelName {
             return whisperKit
@@ -446,57 +672,102 @@ actor NativeASRClient {
         }
     }
 
-    private func qwenModelDirectory(_ configuration: TranscriptionConfiguration) throws -> URL {
-        let raw = configuration.integratedModelPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else {
-            throw TranscriptionError.localRuntime("请在设置中选择 Qwen3-ASR MLX 模型目录。")
-        }
-        let expanded = (raw as NSString).expandingTildeInPath
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: expanded, isDirectory: &isDirectory),
-              isDirectory.boolValue else {
-            throw TranscriptionError.localRuntime("Qwen3-ASR 模型目录不存在：\(expanded)")
-        }
-        let directory = URL(fileURLWithPath: expanded, isDirectory: true)
-        let required = ["config.json", "model.safetensors", "tokenizer.json"]
-        var missing: [String] = []
-        for file in required {
-            let path = directory.appendingPathComponent(file).path
-            if !FileManager.default.fileExists(atPath: path) {
-                missing.append(file)
+    private static let minimumQwenWeightsBytes: Int64 = 400_000_000
+
+    private func resolveQwenModelDirectory(
+        _ configuration: TranscriptionConfiguration,
+        onProgress: (@Sendable (String) -> Void)? = nil
+    ) throws -> URL {
+        let repoID = Self.effectiveQwenRepoID(configuration)
+        let candidates = Self.candidateQwenModelDirectories(
+            repoID: repoID,
+            configuredPath: configuration.integratedModelPath
+        )
+        let fm = FileManager.default
+        var lastError: Error?
+
+        for candidate in candidates {
+            var isDirectory: ObjCBool = false
+            guard fm.fileExists(atPath: candidate.path, isDirectory: &isDirectory),
+                  isDirectory.boolValue else {
+                continue
             }
+            let configPath = candidate.appendingPathComponent("config.json").path
+            let weightsURL = candidate.appendingPathComponent("model.safetensors")
+            guard fm.fileExists(atPath: configPath),
+                  fm.fileExists(atPath: weightsURL.path) else {
+                continue
+            }
+            if let attrs = try? fm.attributesOfItem(atPath: weightsURL.path),
+               let size = attrs[.size] as? NSNumber,
+               size.int64Value < Self.minimumQwenWeightsBytes {
+                lastError = TranscriptionError.localRuntime(
+                    "Qwen3-ASR 权重文件过小（\(ByteCountFormatter.string(fromByteCount: size.int64Value, countStyle: .file))），疑似下载中断。请重试自动下载：\(weightsURL.path)"
+                )
+                continue
+            }
+            let tokenizerURL = candidate.appendingPathComponent("tokenizer.json")
+            if !Qwen3TokenizerSynthesizer.isValidTokenizerJSON(at: tokenizerURL) {
+                onProgress?("正在生成 Qwen3-ASR 分词器配置…")
+                try Qwen3TokenizerSynthesizer.ensureTokenizerJSON(in: candidate)
+            }
+            try validateQwenModelDirectory(candidate)
+            return candidate
+        }
+
+        if let lastError {
+            throw lastError
+        }
+        throw TranscriptionError.localRuntime(
+            "尚未找到本机 Qwen3-ASR 模型（\(repoID)），将自动下载并安装。"
+        )
+    }
+
+    private func validateQwenModelDirectory(_ directory: URL) throws {
+        let fm = FileManager.default
+        let required = ["config.json", "model.safetensors", "tokenizer.json"]
+        let missing = required.filter {
+            !fm.fileExists(atPath: directory.appendingPathComponent($0).path)
         }
         if !missing.isEmpty {
             throw TranscriptionError.localRuntime(
-                "Qwen3-ASR 模型目录不完整，缺少 \(missing.joined(separator: "、"))：\(expanded)。请点「准备模型」，或运行 AGENTS.md R10 补全下载（需含 config.json、model.safetensors≈800MB、tokenizer.json≈11MB）。"
+                "Qwen3-ASR 模型目录不完整，缺少 \(missing.joined(separator: "、"))：\(directory.path)。"
             )
         }
-        // Truncated CDN downloads often leave a tiny/partial weights file.
         let weights = directory.appendingPathComponent("model.safetensors")
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: weights.path),
+        if let attrs = try? fm.attributesOfItem(atPath: weights.path),
            let size = attrs[.size] as? NSNumber,
-           size.int64Value < 400_000_000 {
+           size.int64Value < Self.minimumQwenWeightsBytes {
             throw TranscriptionError.localRuntime(
-                "Qwen3-ASR 权重文件过小（\(ByteCountFormatter.string(fromByteCount: size.int64Value, countStyle: .file))），疑似下载中断。请删除后点「准备模型」重新下载：\(weights.path)"
+                "Qwen3-ASR 权重文件过小（\(ByteCountFormatter.string(fromByteCount: size.int64Value, countStyle: .file))），疑似下载中断：\(weights.path)"
             )
         }
         let tokenizer = directory.appendingPathComponent("tokenizer.json")
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: tokenizer.path),
-           let size = attrs[.size] as? NSNumber,
-           size.int64Value < 5_000_000 {
+        if !Qwen3TokenizerSynthesizer.isValidTokenizerJSON(at: tokenizer) {
+            let size = (try? fm.attributesOfItem(atPath: tokenizer.path)[.size] as? NSNumber)?.int64Value ?? 0
             throw TranscriptionError.localRuntime(
-                "tokenizer.json 过小（\(ByteCountFormatter.string(fromByteCount: size.int64Value, countStyle: .file))），格式不对。请按 AGENTS.md R10 用 transformers 重新生成。"
+                "tokenizer.json 过小（\(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))），格式不正确。"
             )
         }
-        return directory
+    }
+
+    private func removeTruncatedQwenWeightsIfNeeded(repoID: String) {
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Documents", isDirectory: true)
+        let managedDir = documents.appendingPathComponent("huggingface/models/\(repoID)", isDirectory: true)
+        let weights = managedDir.appendingPathComponent("model.safetensors")
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: weights.path),
+           let size = attrs[.size] as? NSNumber,
+           size.int64Value < Self.minimumQwenWeightsBytes {
+            try? FileManager.default.removeItem(at: weights)
+        }
     }
 
     private func downloadQwenModel(
         configuration: TranscriptionConfiguration,
         onProgress: (@Sendable (String) -> Void)?
     ) async throws -> URL {
-        let repoID = configuration.qwenModelRepo.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-            ?? "mlx-community/Qwen3-ASR-0.6B-6bit"
+        let repoID = Self.effectiveQwenRepoID(configuration)
         let hub: HubApiWrapper
         if let endpoint = configuration.normalizedHFEndpoint {
             hub = HubApiWrapper(endpoint: endpoint)

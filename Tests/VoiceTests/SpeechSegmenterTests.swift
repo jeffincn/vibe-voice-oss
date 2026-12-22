@@ -125,4 +125,32 @@ final class SpeechSegmenterTests: XCTestCase {
         XCTAssertEqual(segmenter.currentPhase, .possibleSpeech)
         XCTAssertTrue(segments.isEmpty)
     }
+
+    func testActiveSpeechSnapshotStreamsWhileSpeakingAndClearsAfterCompletion() {
+        let segmenter = SpeechSegmenter(config: Self.config(maximumSpeechSeconds: 10.0))
+        var segments: [SpeechSegment] = []
+
+        push(segmenter, blocks: 10, probability: Self.silence, into: &segments)
+        XCTAssertNil(segmenter.activeSpeechSnapshot(minSamples: 512, maxSamples: 4_096))
+
+        push(segmenter, blocks: 6, probability: Self.speech, into: &segments)
+        let first = segmenter.activeSpeechSnapshot(minSamples: 512, maxSamples: 4_096)
+        XCTAssertNotNil(first)
+
+        push(segmenter, blocks: 6, probability: Self.speech, into: &segments)
+        let second = segmenter.activeSpeechSnapshot(minSamples: 512, maxSamples: 4_096)
+        XCTAssertNotNil(second)
+        if let first, let second {
+            XCTAssertEqual(first.utteranceStartIndex, second.utteranceStartIndex)
+            XCTAssertGreaterThan(second.endSampleIndex, first.endSampleIndex)
+            XCTAssertGreaterThan(second.samples.count, first.samples.count)
+        }
+
+        let capped = segmenter.activeSpeechSnapshot(minSamples: 512, maxSamples: 1_024)
+        XCTAssertEqual(capped?.samples.count, 1_024)
+
+        push(segmenter, blocks: 12, probability: Self.silence, into: &segments)
+        XCTAssertEqual(segments.count, 1)
+        XCTAssertNil(segmenter.activeSpeechSnapshot(minSamples: 512, maxSamples: 4_096))
+    }
 }

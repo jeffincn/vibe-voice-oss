@@ -58,6 +58,7 @@ jobs:
           codesign --verify --deep --strict "$RUNNER_TEMP/Linghan.app"
           ditto -c -k --norsrc --keepParent "$RUNNER_TEMP/Linghan.app" "dist/$ZIP"
           cp dist/VibeVoiceInputMethod.pkg "dist/Linghan-InputMethod-${TAG}.pkg"
+          cp dist/Linghan.pkg "dist/Linghan-${TAG}.pkg"
           SHA=$(shasum -a 256 "dist/$ZIP" | cut -d' ' -f1)
           echo "$SHA  $ZIP" > "dist/$ZIP.sha256"
           echo "zip_sha256=$SHA" >> "$GITHUB_OUTPUT"
@@ -84,6 +85,7 @@ jobs:
             dist/Linghan-*.zip
             dist/Linghan-*.zip.sha256
             dist/Linghan-InputMethod-*.pkg
+            dist/Linghan-v*.pkg
           generate_release_notes: true
 
   update-cask:

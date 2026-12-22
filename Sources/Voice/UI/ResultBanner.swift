@@ -8,7 +8,7 @@ final class ResultBannerController {
     private weak var appState: AppState?
     private var dismissTask: Task<Void, Never>?
     private let bannerWidth: CGFloat = 380
-    private let bannerHeight: CGFloat = 168
+    private let bannerHeight: CGFloat = 196
 
     init(appState: AppState) {
         self.appState = appState
@@ -144,6 +144,22 @@ private struct ResultBannerView: View {
                         .lineLimit(3)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                    if case let .failed(reason) = appState.phase {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label(reason, systemImage: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.orange)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if !appState.pasteAccess.canInsert {
+                                Button(L10n.t(.openAccessibilitySettings)) {
+                                    PasteService.openAccessibilitySettings()
+                                }
+                                .buttonStyle(.link)
+                                .font(.system(size: 11))
+                            }
+                        }
+                    }
                     if appState.settings.roleModeEnabled {
                         Menu {
                             Button("自动判定") { onSelectRole(nil) }

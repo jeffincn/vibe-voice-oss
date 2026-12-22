@@ -344,7 +344,10 @@ private struct SettingsForm: View {
                 pickerRow(L10n.t(.settingsASRMode)) {
                     Picker("", selection: Binding(
                         get: { settings.asrBackend },
-                        set: { settings.asrBackend = $0 }
+                        set: {
+                            settings.asrBackend = $0
+                            appState.handleASRConfigurationChanged()
+                        }
                     )) {
                         ForEach(ASRBackend.allCases) { backend in
                             Text(backend.label).tag(backend)
@@ -359,7 +362,7 @@ private struct SettingsForm: View {
                     .disabled(!settings.isVoicePipelineAvailable)
                 if settings.isVoicePipelineAvailable {
                     caption(L10n.t(.voicePipelineCaption))
-                    if VADService.availableBackend() == .energy {
+                    if settings.voicePipelineEnabled && VADService.availableBackend() == .energy {
                         warningCaption(L10n.t(.vadEnergyFallbackDetail))
                     }
                 } else {
@@ -369,7 +372,10 @@ private struct SettingsForm: View {
                     pickerRow(L10n.t(.settingsEngine)) {
                         Picker("", selection: Binding(
                             get: { settings.integratedASREngine },
-                            set: { settings.integratedASREngine = $0 }
+                            set: {
+                                settings.integratedASREngine = $0
+                                appState.handleASRConfigurationChanged()
+                            }
                         )) {
                             ForEach(IntegratedASREngine.allCases) { engine in
                                 Text(engine.label).tag(engine)
@@ -379,13 +385,17 @@ private struct SettingsForm: View {
                         .pickerStyle(.menu)
                     }
                     caption(settings.integratedASREngine.caption)
-                    if settings.integratedASREngine == .qwen3MLX {
+                    switch settings.integratedASREngine {
+                    case .senseVoiceOnnx:
+                        caption(L10n.t(.senseVoiceDownloadCaption))
+                        caption(L10n.t(.senseVoiceStorageCaption, SenseVoiceModelManifest.defaultModelDirectory().path))
+                    case .qwen3MLX:
                         field(L10n.t(.settingsQwenRepo), text: $settings.qwenModelRepo)
                         caption(L10n.t(.qwenRepoCaption))
                         directoryField(L10n.t(.settingsModelPath), text: $settings.integratedASRModelPath)
                         caption(L10n.t(.currentModel, settings.qwenModelRepo))
                         caption(L10n.t(.modelFilesCaption))
-                    } else {
+                    case .whisperMLX:
                         field(L10n.t(.settingsWhisperKitModel), text: $settings.whisperKitModel)
                         caption(L10n.t(.currentModel, "WhisperKit · \(settings.whisperKitModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "tiny" : settings.whisperKitModel)"))
                         caption(L10n.t(.modelFilesCaption))
@@ -432,6 +442,10 @@ private struct SettingsForm: View {
                 caption(L10n.t(.integratedNoStreamingCaption))
             }
 
+            if settings.asrBackend == .integrated {
+                settingsLocalServiceStatus
+            }
+
             HStack(spacing: 10) {
                 if settings.asrBackend == .integrated {
                     if appState.isPreparingLocalASRModel {
@@ -453,6 +467,45 @@ private struct SettingsForm: View {
                 Text(appState.connectionMessage)
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(connectionMessageColor)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var settingsLocalServiceStatus: some View {
+        switch appState.localServiceStatus {
+        case .idle:
+            EmptyView()
+        case let .checking(message), let .downloading(message), let .installing(message):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(message)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(AppChrome.ink)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let progress = appState.localServiceProgress {
+                    ProgressView(value: progress)
+                        .progressViewStyle(.linear)
+                }
+            }
+        case let .ready(modelName):
+            Label(L10n.t(.serviceReadyBadge, modelName), systemImage: "checkmark.circle.fill")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.green)
+        case let .failed(message):
+            VStack(alignment: .leading, spacing: 4) {
+                warningCaption(L10n.t(.serviceFailedBadge, message))
+                if settings.integratedASREngine != .senseVoiceOnnx {
+                    Button(L10n.t(.serviceSwitchToSenseVoice)) {
+                        appState.switchToLightweightSenseVoice()
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 12))
+                }
             }
         }
     }

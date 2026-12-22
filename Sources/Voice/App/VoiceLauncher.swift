@@ -12,14 +12,40 @@ enum VoiceLauncher {
         do {
             switch args.dropFirst().first {
             case "--voice-smoke" where args.count == 4:
+                let modelDir = args[3]
+                let isSenseVoice = FileManager.default.fileExists(
+                    atPath: URL(fileURLWithPath: modelDir).appendingPathComponent(SenseVoiceModelManifest.modelFilename).path
+                )
+                let engine: IntegratedASREngine = isSenseVoice ? .senseVoiceOnnx : .qwen3MLX
                 let config = TranscriptionConfiguration(
-                    backend: .integrated, integratedEngine: .qwen3MLX,
-                    integratedModelPath: args[3], qwenModelRepo: "", whisperKitModel: "",
+                    backend: .integrated, integratedEngine: engine,
+                    integratedModelPath: modelDir, qwenModelRepo: "", whisperKitModel: "",
                     endpoint: "", model: "", language: "zh", prompt: "", apiKey: ""
                 )
                 let wav = try Data(contentsOf: URL(fileURLWithPath: args[2]))
+                // Warm up model load first so elapsed time reflects inference latency.
+                try await NativeASRClient.shared.checkRuntime(configuration: config)
+                let started = CFAbsoluteTimeGetCurrent()
                 let text = try await TranscriptionClient().transcribe(wav: wav, configuration: config)
+                let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - started) * 1000).rounded())
                 print(text)
+                FileHandle.standardError.write(Data("engine=\(engine.rawValue) inference_ms=\(elapsedMs)\n".utf8))
+            case "--prepare-sensevoice" where args.count == 2:
+                let config = TranscriptionConfiguration(
+                    backend: .integrated, integratedEngine: .senseVoiceOnnx,
+                    integratedModelPath: "", qwenModelRepo: "", whisperKitModel: "",
+                    endpoint: "", model: "", language: "auto", prompt: "", apiKey: ""
+                )
+                let result = try await NativeASRClient.shared.prepareRuntime(
+                    configuration: config,
+                    onProgress: { message in
+                        FileHandle.standardError.write(Data("\(message)\n".utf8))
+                    }
+                )
+                print(result.message)
+                if let path = result.modelPath {
+                    print(path)
+                }
             case "--mic-smoke" where args.count == 2:
                 // Count frames only. Never save, transcribe or paste microphone audio.
                 print("Insertion permission: \(PasteService.access().canInsert)")

@@ -170,6 +170,7 @@ enum ASRBackend: String, CaseIterable, Identifiable, Sendable {
 }
 
 enum IntegratedASREngine: String, CaseIterable, Identifiable, Sendable {
+    case senseVoiceOnnx
     case qwen3MLX
     case whisperMLX
 
@@ -177,13 +178,15 @@ enum IntegratedASREngine: String, CaseIterable, Identifiable, Sendable {
 
     var label: String {
         switch self {
-        case .qwen3MLX: "Qwen3-ASR · mlx-swift-asr"
-        case .whisperMLX: "Whisper · WhisperKit"
+        case .senseVoiceOnnx: L10n.t(.engineSenseVoiceLabel)
+        case .qwen3MLX: L10n.t(.engineQwenLabel)
+        case .whisperMLX: L10n.t(.engineWhisperLabel)
         }
     }
 
     var defaultModel: String {
         switch self {
+        case .senseVoiceOnnx: SenseVoiceModelManifest.directoryName
         case .qwen3MLX: "Qwen3-ASR-0.6B-6bit"
         case .whisperMLX: "tiny"
         }
@@ -191,6 +194,7 @@ enum IntegratedASREngine: String, CaseIterable, Identifiable, Sendable {
 
     var caption: String {
         switch self {
+        case .senseVoiceOnnx: L10n.t(.engineSenseVoiceCaption)
         case .qwen3MLX: L10n.t(.engineQwenCaption)
         case .whisperMLX: L10n.t(.engineWhisperCaption)
         }
@@ -300,6 +304,8 @@ final class AppSettings: ObservableObject {
         static let fuzzyPinyinEnabled = PinyinFuzzyCorrector.defaultsKey
     }
 
+    nonisolated static let defaultQwenModelRepo = "mlx-community/Qwen3-ASR-0.6B-6bit"
+
     /// Language rules for Stage 1 IR extraction (string fields inside Prompt IR JSON).
     static let promptOptimizeLanguageRulesBase = """
     Language rules for all Prompt IR string fields:
@@ -313,7 +319,7 @@ final class AppSettings: ObservableObject {
     @Published var integratedASREngineRaw: String {
         didSet {
             save(integratedASREngineRaw, for: Key.integratedASREngine)
-            let engine = IntegratedASREngine(rawValue: integratedASREngineRaw) ?? .whisperMLX
+            let engine = IntegratedASREngine(rawValue: integratedASREngineRaw) ?? .senseVoiceOnnx
             if engine == .whisperMLX,
                whisperKitModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 whisperKitModel = engine.defaultModel
@@ -325,7 +331,10 @@ final class AppSettings: ObservableObject {
         didSet { save(integratedASRModelPath, for: Key.integratedASRModelPath) }
     }
     @Published var qwenModelRepo: String {
-        didSet { save(qwenModelRepo, for: Key.qwenModelRepo) }
+        didSet {
+            save(qwenModelRepo, for: Key.qwenModelRepo)
+            clearStaleManagedQwenPathIfNeeded(for: qwenModelRepo)
+        }
     }
     @Published var whisperKitModel: String {
         didSet { save(whisperKitModel, for: Key.whisperKitModel) }
@@ -522,7 +531,7 @@ final class AppSettings: ObservableObject {
     }
 
     var integratedASREngine: IntegratedASREngine {
-        get { IntegratedASREngine(rawValue: integratedASREngineRaw) ?? .whisperMLX }
+        get { IntegratedASREngine(rawValue: integratedASREngineRaw) ?? .senseVoiceOnnx }
         set { integratedASREngineRaw = newValue.rawValue }
     }
 
@@ -588,9 +597,9 @@ final class AppSettings: ObservableObject {
         let storedASRBackend = defaults.string(forKey: Key.asrBackend) ?? ASRBackend.integrated.rawValue
         asrBackendRaw = ASRBackend(rawValue: storedASRBackend)?.rawValue ?? ASRBackend.integrated.rawValue
         let storedIntegratedEngine = defaults.string(forKey: Key.integratedASREngine)
-            ?? IntegratedASREngine.whisperMLX.rawValue
+            ?? IntegratedASREngine.senseVoiceOnnx.rawValue
         integratedASREngineRaw = IntegratedASREngine(rawValue: storedIntegratedEngine)?.rawValue
-            ?? IntegratedASREngine.whisperMLX.rawValue
+            ?? IntegratedASREngine.senseVoiceOnnx.rawValue
         endpoint = KeychainStore.coalesceString(
             defaults: defaults,
             key: Key.endpoint,
@@ -604,7 +613,7 @@ final class AppSettings: ObservableObject {
         qwenModelRepo = KeychainStore.coalesceString(
             defaults: defaults,
             key: Key.qwenModelRepo,
-            fallback: "mlx-community/Qwen3-ASR-0.6B-6bit"
+            fallback: Self.defaultQwenModelRepo
         )
         let storedWhisperKitModel = KeychainStore.coalesceString(
             defaults: defaults,
@@ -825,6 +834,27 @@ final class AppSettings: ObservableObject {
         defaults.set(value, forKey: key)
     }
 
+    private func clearStaleManagedQwenPathIfNeeded(for repoID: String) {
+        let trimmedPath = integratedASRModelPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPath.isEmpty else { return }
+        let expanded = (trimmedPath as NSString).expandingTildeInPath
+        let url = URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL
+        let path = url.path
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Documents", isDirectory: true)
+        let managedRoots = [
+            documents.appendingPathComponent("huggingface/models", isDirectory: true).standardizedFileURL.path + "/",
+            documents.appendingPathComponent("VibeVoiceOSS/Models", isDirectory: true).standardizedFileURL.path + "/",
+        ]
+        guard managedRoots.contains(where: { path.hasPrefix($0) }) else { return }
+        let effectiveRepo = repoID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetName = (effectiveRepo.isEmpty ? Self.defaultQwenModelRepo : effectiveRepo)
+            .components(separatedBy: "/").last ?? ""
+        if !targetName.isEmpty && url.lastPathComponent != targetName {
+            integratedASRModelPath = ""
+        }
+    }
+
     private func syncPromptToSQLite(_ prompt: String) {
         let words = prompt
             .components(separatedBy: .newlines)
@@ -890,6 +920,11 @@ final class AppSettings: ObservableObject {
             return
         }
         includeOriginalOutput = included
+    }
+
+    func clearTargetLanguages() {
+        targetLanguageIDs = []
+        includeOriginalOutput = true
     }
 
     var configuration: TranscriptionConfiguration {

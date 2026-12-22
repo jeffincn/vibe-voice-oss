@@ -20,10 +20,10 @@ struct SpeechSegmenterConfig: Sendable {
     /// Ignore bursts shorter than this.
     var minimumSpeechSeconds: Double = 0.18
     /// Force-complete if continuous speech exceeds this.
-    var maximumSpeechSeconds: Double = 20.0
+    var maximumSpeechSeconds: Double = 12.0
     /// How long silence must last in PossibleEnd before completing.
-    /// Longer than a brief thinking pause so mid-sentence hesitation doesn't orphan context.
-    var endpointTimeoutSeconds: Double = 1.20
+    /// Responsive enough for live caption lock-in without cutting normal cadence.
+    var endpointTimeoutSeconds: Double = 0.75
     /// How long speech must stay above threshold to leave Idle.
     var speechOnsetSeconds: Double = 0.08
 
@@ -40,6 +40,12 @@ struct SpeechSegmenterConfig: Sendable {
 struct SpeechSegment: Sendable {
     let samples: [Float]
     let durationSeconds: Double
+}
+
+struct ActiveSpeechSnapshot: Sendable {
+    let samples: [Float]
+    let utteranceStartIndex: Int
+    let endSampleIndex: Int
 }
 
 /// State machine: Idle → PossibleSpeech → Speaking → PossibleEnd → Completed → Idle.
@@ -176,6 +182,30 @@ final class SpeechSegmenter: @unchecked Sendable {
             }
 
             return nil
+        }
+    }
+
+    /// Non-destructive snapshot of the in-progress utterance for live partial captions.
+    func activeSpeechSnapshot(
+        minSamples: Int = 6_400,
+        maxSamples: Int = 16_000 * 10
+    ) -> ActiveSpeechSnapshot? {
+        lock.withLock {
+            guard phase == .speaking
+                || phase == .possibleEnd
+                || (phase == .possibleSpeech && speechSamples >= minSamples) else {
+                return nil
+            }
+            let rawLength = max(0, absoluteSampleCount - segmentStartIndex)
+            guard rawLength >= minSamples else { return nil }
+            let take = min(rawLength, maxSamples)
+            let samples = exportSegment(length: take)
+            guard samples.count >= minSamples else { return nil }
+            return ActiveSpeechSnapshot(
+                samples: samples,
+                utteranceStartIndex: segmentStartIndex,
+                endSampleIndex: absoluteSampleCount
+            )
         }
     }
 

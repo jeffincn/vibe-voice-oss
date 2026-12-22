@@ -130,6 +130,22 @@ final class AppState: ObservableObject {
         return settings.promptTarget.label
     }
 
+    enum LocalServiceStatus: Equatable {
+        case idle
+        case checking(String)
+        case downloading(String)
+        case installing(String)
+        case ready(String)
+        case failed(String)
+
+        var isWorking: Bool {
+            switch self {
+            case .checking, .downloading, .installing: true
+            default: false
+            }
+        }
+    }
+
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var connectionMessage = ""
     @Published private(set) var capabilityMessage = ""
@@ -146,6 +162,8 @@ final class AppState: ObservableObject {
     @Published private(set) var launchAtLoginMessage = ""
     @Published private(set) var lastCapabilities = OMLXCapabilities.unknown
     @Published private(set) var isPreparingLocalASRModel = false
+    @Published private(set) var localServiceStatus: LocalServiceStatus = .idle
+    @Published private(set) var localServiceProgress: Double?
     let settings = AppSettings()
     let stageTiming = StageTimingStore()
     let tokenUsage = TokenUsageStore()
@@ -182,6 +200,9 @@ final class AppState: ObservableObject {
     /// Serializes start paths so overlapping ⌘⇧R / menu / permission probe cannot double-open the engine.
     private var isStartingRecording = false
     private var installingUpdate = false
+    private var bootstrapTask: Task<Void, Never>?
+    private var localASRPreparationID = UUID()
+    private var localASRPreparationTask: Task<Void, Never>?
 
     var canInstallUpdate: Bool {
         !phase.isBusy && !isStartingRecording && !isStartingVoicePipeline && !voicePipelineSessionActive
@@ -202,6 +223,7 @@ final class AppState: ObservableObject {
     private var isStartingVoicePipeline = false
     /// True while an open Voice Pipeline listen session owns the mic/HUD (independent of the settings toggle).
     private var voicePipelineSessionActive = false
+    var isVoicePipelineActive: Bool { voicePipelineSessionActive || isStartingVoicePipeline }
 
     var phaseLabel: String {
         if settings.effectiveVoicePipelineEnabled {
@@ -236,7 +258,7 @@ final class AppState: ObservableObject {
         let inputMethodRequestID: UUID?
     }
 
-    init() {
+    init(autoBootstrap: Bool = true) {
         hotKey = HotKeyManager()
         // Clicking the menu bar can bring our own app forward before Record is pressed.
         rememberExternalApp()
@@ -300,6 +322,14 @@ final class AppState: ObservableObject {
         inputMethodMonitorTask = Task { @MainActor [weak self] in
             await self?.monitorInputMethodBridge()
         }
+        if autoBootstrap,
+           ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            bootstrapTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { return }
+                self?.bootstrapLocalServicesIfNeeded()
+            }
+        }
     }
 
     private func rememberExternalApp() {
@@ -318,6 +348,39 @@ final class AppState: ObservableObject {
     // never needs to be added to the on-disk bridge file.
     private var pendingLearning: (id: UUID, heard: String, output: String)?
 
+    private func failPendingInputMethodRequest(message: String) {
+        guard let requestID = inputMethodRequestID else { return }
+        inputMethodRequestID = nil
+        if let state = inputMethodBridge.load(), state.requestID == requestID,
+           state.status == .requested || state.status == .recording || state.status == .stopRequested || state.status == .processing {
+            _ = inputMethodBridge.update(.failed, from: state, message: message)
+        }
+    }
+
+    @MainActor
+    func handlePrimaryMenuAction() {
+        if isStartingVoicePipeline {
+            stopVoicePipeline(deliver: false)
+            return
+        }
+        if voicePipelineSessionActive || voicePipeline.isListening {
+            stopVoicePipeline(deliver: true)
+            return
+        }
+        switch phase {
+        case .finalizing, .transcribing, .structuring, .translating, .optimizing, .routing:
+            cancelActiveSession()
+        case .recording:
+            finishRecording()
+        default:
+            if settings.effectiveVoicePipelineEnabled {
+                Task { await toggleVoicePipeline() }
+            } else {
+                Task { await beginRecording() }
+            }
+        }
+    }
+
     private func monitorInputMethodBridge() async {
         while !Task.isCancelled {
             _ = inputMethodBridge.recoverInterruptedWork()
@@ -334,12 +397,22 @@ final class AppState: ObservableObject {
                 case .requested where phase == .idle && !installingUpdate:
                     inputMethodRequestID = state.requestID
                     _ = inputMethodBridge.update(.recording, from: state)
-                    await beginRecording(outputMode: RecordingOutputMode(rawValue: state.mode.rawValue) ?? .smartRoute)
-                case .stopRequested where phase == .recording:
-                    finishRecording()
-                    _ = inputMethodBridge.update(.processing, from: state)
-                case .stopRequested where phase == .idle:
-                    _ = inputMethodBridge.update(.failed, from: state, message: "没有正在进行的录音")
+                    let mode = RecordingOutputMode(rawValue: state.mode.rawValue) ?? .smartRoute
+                    if settings.effectiveVoicePipelineEnabled {
+                        await toggleVoicePipeline(outputMode: mode)
+                    } else {
+                        await beginRecording(outputMode: mode)
+                    }
+                case .stopRequested:
+                    if voicePipelineSessionActive || voicePipeline.isListening || isStartingVoicePipeline {
+                        _ = inputMethodBridge.update(.processing, from: state)
+                        await finishVoicePipeline(deliver: true)
+                    } else if phase == .recording {
+                        finishRecording()
+                        _ = inputMethodBridge.update(.processing, from: state)
+                    } else if phase == .idle {
+                        _ = inputMethodBridge.update(.failed, from: state, message: "没有正在进行的录音")
+                    }
                 default: break
                 }
             }
@@ -363,7 +436,11 @@ final class AppState: ObservableObject {
     /// Toggle Voice Pipeline (VAD → local ASR). Ending the session runs the same post rules as
     /// push-to-talk (structure / translate / Prompt / smart route) then pastes the result.
     func toggleVoicePipeline(outputMode: RecordingOutputMode? = nil) async {
-        if isStartingVoicePipeline || installingUpdate { return }
+        if installingUpdate { return }
+        if isStartingVoicePipeline {
+            stopVoicePipeline(deliver: false)
+            return
+        }
 
         // Stop only when actively listening (not while stuck on a start-failure screen).
         if voicePipeline.isListening {
@@ -473,6 +550,15 @@ final class AppState: ObservableObject {
             }
             .store(in: &pipelineObservation)
 
+        voicePipeline.$livePartialText
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] text in
+                MainActor.assumeIsolated { self?.applyVoicePipelineLivePartial(text) }
+            }
+            .store(in: &pipelineObservation)
+
         voicePipeline.$state
             .dropFirst()
             .removeDuplicates()
@@ -526,12 +612,16 @@ final class AppState: ObservableObject {
         voicePipelineSessionActive = false
         audioLevel = 0
         audioBands = .silent
+        if deliver {
+            capturePasteTarget()
+        }
 
         guard deliver, !text.isEmpty || sessionPCM.count >= 8_000 else {
             lastTranscript = text
             partialTranscript = text
             stableTranscript = text
             sessionOutputMode = nil
+            failPendingInputMethodRequest(message: text.isEmpty ? L10n.t(.cancelled) : L10n.t(.done))
             if stageTiming.hasActiveSession {
                 stageTiming.finishSession(
                     outcome: .cancelled,
@@ -548,7 +638,8 @@ final class AppState: ObservableObject {
         // Full-session re-ASR collapses pauses into one paragraph — only use it when we
         // have a single continuous utterance (0–1 segments).
         if segments.count <= 1,
-           settings.configuration.integratedEngine == .qwen3MLX,
+           (settings.configuration.integratedEngine == .senseVoiceOnnx
+               || settings.configuration.integratedEngine == .qwen3MLX),
            sessionPCM.count >= 8_000 {
             phase = .transcribing
             connectionMessage = L10n.t(.phaseTranscribing)
@@ -580,9 +671,16 @@ final class AppState: ObservableObject {
 
         guard !text.isEmpty else {
             sessionOutputMode = nil
+            failPendingInputMethodRequest(message: L10n.t(.failed))
             phase = .failed(L10n.t(.failed))
             connectionMessage = L10n.t(.failed)
             recordingHUD.show()
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(1500))
+                guard let self, case .failed = self.phase else { return }
+                self.phase = .idle
+                self.recordingHUD.hide()
+            }
             return
         }
 
@@ -620,7 +718,7 @@ final class AppState: ObservableObject {
             outputMode: outputMode,
             roleCandidates: settings.activeRoleCandidates,
             lockedRole: settings.lockedRole,
-            inputMethodRequestID: nil
+            inputMethodRequestID: inputMethodRequestID
         )
         sessionOutputMode = nil
         transcriptionTask?.cancel()
@@ -685,10 +783,33 @@ final class AppState: ObservableObject {
                 phase = .recording
                 recordingHUD.show()
             } else {
+                failPendingInputMethodRequest(message: message)
                 phase = .failed(message)
                 connectionMessage = message
                 recordingHUD.show()
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(2500))
+                    guard let self, case .failed = self.phase else { return }
+                    self.phase = .idle
+                    self.recordingHUD.hide()
+                }
             }
+        }
+    }
+
+    private func applyVoicePipelineLivePartial(_ text: String) {
+        let live = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let committed = lastTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        stableTranscript = committed
+        if live.isEmpty {
+            partialTranscript = committed
+        } else if committed.isEmpty {
+            partialTranscript = live
+        } else {
+            partialTranscript = committed + "\n" + live
+        }
+        if !partialTranscript.isEmpty {
+            recordingHUD.show()
         }
     }
 
@@ -791,6 +912,7 @@ final class AppState: ObservableObject {
 
     func finishRecording() {
         guard phase == .recording else { return }
+        capturePasteTarget()
         do {
             let wav = try recorder.stop()
             audioLevel = 0
@@ -1177,18 +1299,30 @@ final class AppState: ObservableObject {
     func testConnection() {
         let configuration = settings.configuration
         if configuration.backend == .integrated {
+            let modelName = localASRModelDisplayName(configuration)
             connectionMessage = L10n.t(.checkingLocalASR)
             capabilityMessage = L10n.t(.localASRFirstUseHint)
+            if !isPreparingLocalASRModel {
+                localServiceStatus = .checking(L10n.t(.serviceCheckingModel, modelName))
+            }
             Task {
                 do {
-                    try await client.checkServer(configuration: configuration)
+                    let resolvedPath = try await NativeASRClient.shared.checkRuntime(configuration: configuration)
+                    if configuration.integratedEngine == .qwen3MLX,
+                       let path = resolvedPath,
+                       settings.integratedASRModelPath != path {
+                        settings.integratedASRModelPath = path
+                    }
                     connectionMessage = L10n.t(.localASRReady)
+                    localServiceStatus = .ready(modelName)
+                    capabilityMessage = L10n.t(.serviceReadyDetail, modelName)
                 } catch {
                     connectionMessage = L10n.t(.localASRCheckFailed, error.localizedDescription)
+                    localServiceStatus = .failed(error.localizedDescription)
+                    let caps = await OMLXCapabilityProbe.probe(configuration: configuration)
+                    lastCapabilities = caps
+                    capabilityMessage = caps.summary
                 }
-                let caps = await OMLXCapabilityProbe.probe(configuration: configuration)
-                lastCapabilities = caps
-                capabilityMessage = caps.summary
             }
             return
         }
@@ -1222,100 +1356,163 @@ final class AppState: ObservableObject {
         return "\(message) · \(L10n.t(.cleartextEndpointWarning))"
     }
 
-    func prepareLocalASRModel() {
+    func bootstrapLocalServicesIfNeeded() {
+        guard settings.asrBackend == .integrated else {
+            localServiceStatus = .idle
+            return
+        }
+        prepareLocalASRModel(automatic: true)
+    }
+
+    func handleASRConfigurationChanged() {
+        bootstrapTask?.cancel()
+        bootstrapTask = nil
+        localASRPreparationTask?.cancel()
+        localASRPreparationTask = nil
+        localASRPreparationID = UUID()
+        isPreparingLocalASRModel = false
+        if settings.asrBackend == .integrated {
+            Task {
+                await NativeASRClient.shared.cancelPreparation()
+                await MainActor.run {
+                    self.bootstrapLocalServicesIfNeeded()
+                }
+            }
+        } else {
+            localServiceStatus = .idle
+            Task { await NativeASRClient.shared.cancelPreparation() }
+        }
+    }
+
+    func prepareLocalASRModel(automatic: Bool = false) {
         let configuration = settings.configuration
         guard configuration.backend == .integrated else {
-            connectionMessage = L10n.t(.apiNoLocalModel)
+            if !automatic {
+                connectionMessage = L10n.t(.apiNoLocalModel)
+            }
+            localServiceStatus = .idle
             return
         }
         guard !isPreparingLocalASRModel else {
             connectionMessage = L10n.t(.preparingLocalASR)
             return
         }
+        let modelName = localASRModelDisplayName(configuration)
         let guidance = NativeASRClient.downloadGuidance(configuration: configuration)
+        let runID = UUID()
+        localASRPreparationID = runID
         isPreparingLocalASRModel = true
+        localServiceProgress = nil
+        localServiceStatus = .checking(L10n.t(.serviceCheckingModel, modelName))
         connectionMessage = L10n.t(.preparingLocalASR)
-        capabilityMessage = localASRPreparationMessage(configuration: configuration, guidance: guidance)
-        Task {
-            defer { isPreparingLocalASRModel = false }
+        capabilityMessage = L10n.t(.serviceAutoSetupHint, modelName)
+        localASRPreparationTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.localASRPreparationID == runID {
+                    self.isPreparingLocalASRModel = false
+                    self.localASRPreparationTask = nil
+                }
+            }
             do {
                 let result = try await NativeASRClient.shared.prepareRuntime(
                     configuration: configuration,
-                    onProgress: { [weak self] message in
+                    onProgressFraction: { [weak self] message, fraction in
                         Task { @MainActor in
-                            self?.capabilityMessage = message
+                            guard let self, self.localASRPreparationID == runID else { return }
+                            self.capabilityMessage = message
+                            if let fraction {
+                                self.localServiceProgress = fraction
+                            }
+                            if message.contains("下载") || message.contains("重试") || message.contains("切换") || message.contains("回退") {
+                                self.localServiceStatus = .downloading(message)
+                            } else if message.contains("加载") || message.contains("预热") || message.contains("分词") || message.contains("校验") || message.contains("解压") {
+                                self.localServiceStatus = .installing(message)
+                            } else {
+                                self.localServiceStatus = .checking(message)
+                            }
                         }
                     }
                 )
+                guard self.localASRPreparationID == runID else { return }
                 if let path = result.modelPath,
                    configuration.integratedEngine == .qwen3MLX {
-                    settings.integratedASRModelPath = path
+                    self.settings.integratedASRModelPath = path
                 }
-                connectionMessage = result.message
-                let caps = await OMLXCapabilityProbe.probe(configuration: settings.configuration)
-                lastCapabilities = caps
-                capabilityMessage = caps.summary
+                self.localServiceProgress = nil
+                self.localServiceStatus = .ready(modelName)
+                self.connectionMessage = result.message
+                self.capabilityMessage = L10n.t(.serviceReadyDetail, modelName)
             } catch is CancellationError {
-                connectionMessage = L10n.t(.cancelled)
+                guard self.localASRPreparationID == runID else { return }
+                self.localServiceProgress = nil
+                self.localServiceStatus = .idle
+                self.connectionMessage = L10n.t(.cancelled)
             } catch {
-                connectionMessage = L10n.t(.prepareLocalASRFailed, error.localizedDescription)
-                capabilityMessage = localASRFailureHelp(error: error, guidance: guidance)
+                guard self.localASRPreparationID == runID else { return }
+                self.localServiceProgress = nil
+                self.localServiceStatus = .failed(error.localizedDescription)
+                self.connectionMessage = L10n.t(.prepareLocalASRFailed, error.localizedDescription)
+                self.capabilityMessage = self.localASRFailureHelp(
+                    error: error,
+                    guidance: guidance,
+                    engine: configuration.integratedEngine
+                )
             }
         }
     }
 
     func cancelLocalASRModelPreparation() {
         guard isPreparingLocalASRModel else { return }
+        localASRPreparationID = UUID()
+        localASRPreparationTask?.cancel()
+        localASRPreparationTask = nil
+        isPreparingLocalASRModel = false
+        localServiceProgress = nil
+        localServiceStatus = .idle
         connectionMessage = L10n.t(.cancel)
         Task {
             await NativeASRClient.shared.cancelPreparation()
         }
     }
 
-    private func localASRPreparationMessage(
-        configuration: TranscriptionConfiguration,
-        guidance: NativeASRDownloadGuidance
-    ) -> String {
-        var lines = [
-            localASRModelSummary(configuration),
-            guidance.detail,
-            "手动下载命令：\(guidance.manualCommand)"
-        ]
-        if let hf = hfCLIPath() {
-            lines.append("已检测到 hf CLI：\(hf)")
-        } else {
-            lines.append("未检测到 hf CLI；内置下载器仍会尝试下载。需要手动处理时，请先安装：python3 -m pip install --user -U huggingface_hub hf-xet")
-        }
-        return lines.joined(separator: "\n")
-    }
-
-    private func localASRModelSummary(_ configuration: TranscriptionConfiguration) -> String {
+    private func localASRModelDisplayName(_ configuration: TranscriptionConfiguration) -> String {
         switch configuration.integratedEngine {
+        case .senseVoiceOnnx:
+            return SenseVoiceModelManifest.displayName
         case .qwen3MLX:
-            let path = configuration.integratedModelPath.trimmingCharacters(in: .whitespacesAndNewlines)
-            return path.isEmpty
-                ? "当前本地 ASR：Qwen3-ASR · \(configuration.qwenModelRepo)"
-                : "当前本地 ASR：Qwen3-ASR · \(configuration.qwenModelRepo) · \(path)"
+            let repoID = NativeASRClient.effectiveQwenRepoID(configuration)
+            return repoID.components(separatedBy: "/").last ?? "Qwen3-ASR"
         case .whisperMLX:
             let model = AppSettings.normalizeWhisperKitModel(configuration.whisperKitModel)
-            return "当前本地 ASR：WhisperKit · \(model.isEmpty ? "tiny" : model)"
+            return "WhisperKit · \(model.isEmpty ? "tiny" : model)"
         }
     }
 
-    private func localASRFailureHelp(error: Error, guidance: NativeASRDownloadGuidance) -> String {
+    func switchToLightweightSenseVoice() {
+        settings.asrBackend = .integrated
+        settings.integratedASREngine = .senseVoiceOnnx
+        handleASRConfigurationChanged()
+    }
+
+    private func localASRFailureHelp(
+        error: Error,
+        guidance: NativeASRDownloadGuidance,
+        engine: IntegratedASREngine
+    ) -> String {
+        if engine == .senseVoiceOnnx {
+            return L10n.t(.senseVoiceFailureHint)
+        }
         let text = error.localizedDescription.lowercased()
         var lines: [String] = []
         if text.contains("401") || text.contains("403") || text.contains("unauthorized") || text.contains("forbidden") || text.contains("gated") {
-            lines.append("看起来需要 Hugging Face 授权。请在终端执行：hf auth login")
+            lines.append("Looks like this optional model requires Hugging Face authorization. You can switch to the default SenseVoiceSmall int8 engine with no login required.")
         }
         if text.contains("model load failed") || text.contains("failed to load") || text.contains("runtime init failed") {
-            lines.append("模型文件存在但运行时加载失败。请先点「准备模型」修复缓存；如果仍失败，切换到 WhisperKit tiny 或重新下载 Qwen3-ASR 6bit。")
+            lines.append("模型文件存在但运行时加载失败。请先点「准备模型」修复缓存，或一键改用默认轻量引擎 SenseVoiceSmall int8。")
         }
-        lines.append("也可以手动下载后再回到本页检查。")
-        lines.append("命令：\(guidance.manualCommand)")
-        if hfCLIPath() == nil {
-            lines.append("如果提示找不到 hf，请先执行：python3 -m pip install --user -U huggingface_hub hf-xet")
-        }
+        lines.append("无需登录推荐：点击「\(L10n.t(.serviceSwitchToSenseVoice))」即可直接离线使用。")
+        lines.append("手动下载参考：\(guidance.manualCommand)")
         return lines.joined(separator: "\n")
     }
 
@@ -1488,14 +1685,14 @@ final class AppState: ObservableObject {
 
     /// Abort recording or any in-flight pipeline stage without producing output.
     func cancelActiveSession() {
-        if settings.effectiveVoicePipelineEnabled,
-           voicePipeline.isListening
+        if voicePipelineSessionActive
+            || voicePipeline.isListening
             || isStartingVoicePipeline
             || {
                 if case .failed = voicePipeline.state { return true }
                 return false
             }() {
-            stopVoicePipeline()
+            stopVoicePipeline(deliver: !isStartingVoicePipeline && voicePipeline.isListening)
             return
         }
         switch phase {
@@ -1511,6 +1708,7 @@ final class AppState: ObservableObject {
             partialTranscript = ""
             stableTranscript = ""
             sessionOutputMode = nil
+            failPendingInputMethodRequest(message: L10n.t(.cancelled))
             if stageTiming.hasActiveSession {
                 stageTiming.finishSession(outcome: .cancelled, message: L10n.t(.cancelled))
             }
@@ -1519,7 +1717,9 @@ final class AppState: ObservableObject {
         case .finalizing, .transcribing, .structuring, .translating, .optimizing, .routing:
             cancelTranscription()
         default:
-            break
+            failPendingInputMethodRequest(message: L10n.t(.cancelled))
+            phase = .idle
+            recordingHUD.hide()
         }
     }
 
@@ -1535,6 +1735,7 @@ final class AppState: ObservableObject {
         transcriptionTask = nil
         streamingSession?.cancel()
         streamingSession = nil
+        failPendingInputMethodRequest(message: L10n.t(.cancelled))
         stageTiming.finishSession(outcome: .cancelled, message: L10n.t(.cancelled))
         phase = .failed(L10n.t(.cancelledPeriod))
         recordingHUD.hide()

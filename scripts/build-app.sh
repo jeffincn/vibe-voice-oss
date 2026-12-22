@@ -12,6 +12,7 @@ INPUT_METHOD_PKG_ID="$INPUT_METHOD_BUNDLE_ID"
 INPUT_METHOD_PKG="$ROOT/dist/VibeVoiceInputMethod.pkg"
 ICON_NAME="VibeVoiceOSS"
 RIME_PREFIX="${VIBE_VOICE_RIME_PREFIX:-/opt/homebrew/opt/librime}"
+SHERPA_PREFIX="${VIBE_VOICE_SHERPA_PREFIX:-$ROOT/Vendor/sherpa-onnx}"
 
 if [[ ! -f "$RIME_PREFIX/include/rime_api.h" || ! -f "$RIME_PREFIX/lib/librime.1.dylib" ]]; then
     echo "error: librime is required to build the pinyin input method." >&2
@@ -19,6 +20,11 @@ if [[ ! -f "$RIME_PREFIX/include/rime_api.h" || ! -f "$RIME_PREFIX/lib/librime.1
     exit 1
 fi
 export VIBE_VOICE_RIME_PREFIX="$RIME_PREFIX"
+
+if [[ ! -f "$SHERPA_PREFIX/lib/libsherpa-onnx-c-api.dylib" || ! -f "$SHERPA_PREFIX/lib/libonnxruntime.dylib" || ! -f "$SHERPA_PREFIX/include/sherpa-onnx/c-api/c-api.h" ]]; then
+    VIBE_VOICE_SHERPA_PREFIX="$SHERPA_PREFIX" zsh "$ROOT/scripts/prepare-sherpa-onnx.sh"
+fi
+export VIBE_VOICE_SHERPA_PREFIX="$SHERPA_PREFIX"
 
 # The name is interpolated into paths that get rm -rf'd, including one under
 # /Applications, so it has to stay a plain bundle name.
@@ -74,8 +80,11 @@ if [[ ! -f "$METALLIB" ]] || [[ "$ROOT/.build/checkouts/mlx-swift/Package.swift"
     echo "MLX metallib compiled: $(du -h "$METALLIB" | cut -f1)"
 fi
 
-mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_APP/Contents/Resources"
+mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_APP/Contents/Resources" "$STAGED_APP/Contents/Frameworks"
 cp "$ROOT/.build/release/${EXECUTABLE_NAME}" "$STAGED_APP/Contents/MacOS/${EXECUTABLE_NAME}"
+cp -f "$SHERPA_PREFIX/lib/libsherpa-onnx-c-api.dylib" "$STAGED_APP/Contents/Frameworks/libsherpa-onnx-c-api.dylib"
+cp -f "$SHERPA_PREFIX/lib/libonnxruntime.dylib" "$STAGED_APP/Contents/Frameworks/libonnxruntime.dylib"
+install_name_tool -delete_rpath "$SHERPA_PREFIX/lib" "$STAGED_APP/Contents/MacOS/${EXECUTABLE_NAME}" 2>/dev/null || true
 # Place metallib inside a flat .bundle matching SWIFTPM_BUNDLE ("mlx-swift_Cmlx")
 # so MLX's load_swiftpm_library() finds it via NS::Bundle::mainBundle()->bundleURL().
 MLX_BUNDLE="$STAGED_APP/Contents/Resources/mlx-swift_Cmlx.bundle"
@@ -86,6 +95,11 @@ for lproj in "$ROOT/Resources/Voice"/*.lproj(N); do
     ditto "$lproj" "$STAGED_APP/Contents/Resources/${lproj:t}"
 done
 cp "$ROOT/Resources/Voice/${ICON_NAME}.icns" "$STAGED_APP/Contents/Resources/${ICON_NAME}.icns"
+if [[ -d "$ROOT/Resources/Voice/SileroVAD/silero_vad.mlpackage" ]]; then
+    VAD_DEST="$STAGED_APP/Contents/Resources/SileroVAD"
+    mkdir -p "$VAD_DEST"
+    xcrun coremlcompiler compile "$ROOT/Resources/Voice/SileroVAD/silero_vad.mlpackage" "$VAD_DEST"
+fi
 if [[ -d "$ROOT/Resources/InputMethod/Lexicon" ]]; then
     ditto "$ROOT/Resources/InputMethod/Lexicon" "$STAGED_APP/Contents/Resources/Lexicon"
 fi
@@ -189,6 +203,7 @@ if [[ ! -f "$IMK_ENTITLEMENTS" ]]; then
 fi
 IMK_SIGN_ARGS=(--force --timestamp=none --options runtime --entitlements "$IMK_ENTITLEMENTS")
 ENTITLEMENTS="$ROOT/Resources/Voice/${EXECUTABLE_NAME}.entitlements"
+DYLIB_SIGN_ARGS=(--force --timestamp=none)
 if [[ -z "${VIBE_VOICE_SKIP_HARDENED_RUNTIME:-}" ]]; then
     # The hardened runtime stops other processes from injecting code into the app
     # or reading the memory that holds decrypted API keys, and is a prerequisite
@@ -200,6 +215,7 @@ if [[ -z "${VIBE_VOICE_SKIP_HARDENED_RUNTIME:-}" ]]; then
         exit 1
     fi
     SIGN_ARGS+=(--options runtime --entitlements "$ENTITLEMENTS")
+    DYLIB_SIGN_ARGS+=(--options runtime)
     echo "Hardened runtime: enabled"
 else
     echo "Hardened runtime: disabled (VIBE_VOICE_SKIP_HARDENED_RUNTIME set)"
@@ -210,6 +226,9 @@ if [[ -n "$IDENTITY" ]]; then
         [[ -f "$nested_binary" ]] && codesign "${IMK_SIGN_ARGS[@]}" --sign "$IDENTITY" "$nested_binary"
     done
     codesign "${IMK_SIGN_ARGS[@]}" --sign "$IDENTITY" "$IMK_STAGED"
+    for app_dylib in "$STAGED_APP/Contents/Frameworks"/*.dylib(N); do
+        [[ -f "$app_dylib" ]] && codesign "${DYLIB_SIGN_ARGS[@]}" --sign "$IDENTITY" "$app_dylib"
+    done
     codesign "${SIGN_ARGS[@]}" --sign "$IDENTITY" "$STAGED_APP"
     echo "Signed with: $IDENTITY"
 else
@@ -217,6 +236,9 @@ else
         [[ -f "$nested_binary" ]] && codesign "${IMK_SIGN_ARGS[@]}" --sign - "$nested_binary"
     done
     codesign "${IMK_SIGN_ARGS[@]}" --sign - "$IMK_STAGED"
+    for app_dylib in "$STAGED_APP/Contents/Frameworks"/*.dylib(N); do
+        [[ -f "$app_dylib" ]] && codesign "${DYLIB_SIGN_ARGS[@]}" --sign - "$app_dylib"
+    done
     codesign "${SIGN_ARGS[@]}" --sign - "$STAGED_APP"
     echo "Warning: no persistent code-signing identity found; permissions may reset after rebuild."
 fi
@@ -295,6 +317,11 @@ if [[ -z "$INSTALLER_IDENTITY" ]]; then
         | head -n 1)
 fi
 rm -f "$INPUT_METHOD_PKG"
+UNIFIED_PKG="$ROOT/dist/${APP_NAME}.pkg"
+UNIFIED_PACKAGES="$STAGING_DIR/packages"
+mkdir -p "$UNIFIED_PACKAGES"
+cp -f "$PKG_UNSIGNED" "$UNIFIED_PACKAGES/VibeVoiceInputMethod.pkg"
+
 if [[ -n "$INSTALLER_IDENTITY" ]]; then
     productsign --sign "$INSTALLER_IDENTITY" "$PKG_UNSIGNED" "$INPUT_METHOD_PKG"
     echo "Installer signed with: $INSTALLER_IDENTITY"
@@ -310,6 +337,81 @@ test -f "$PKG_EXPANDED/Scripts/postinstall"
 PKG_PAYLOAD_IMK="$PKG_EXPANDED/Payload/$INPUT_METHOD_BUNDLE_NAME"
 test -d "$PKG_PAYLOAD_IMK"
 codesign --verify --deep --strict "$PKG_PAYLOAD_IMK"
+
+# Build a unified single-step installer containing both Linghan.app and the
+# Pinyin input method so first-time users only run one package.
+APP_SHORT_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
+    "$STAGED_APP/Contents/Info.plist")
+APP_BUILD_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' \
+    "$STAGED_APP/Contents/Info.plist")
+APP_PKG_VERSION="${APP_SHORT_VERSION}.${APP_BUILD_VERSION}"
+APP_PKG_ROOT="$STAGING_DIR/app-pkg-root"
+APP_COMPONENTS="$STAGING_DIR/app-components.plist"
+UNIFIED_UNSIGNED="$STAGING_DIR/${APP_NAME}-unsigned.pkg"
+UNIFIED_EXPANDED="$STAGING_DIR/unified-expanded"
+DISTRIBUTION_XML="$STAGING_DIR/distribution.xml"
+
+mkdir -p "$APP_PKG_ROOT"
+COPYFILE_DISABLE=1 ditto --norsrc "$STAGED_APP" "$APP_PKG_ROOT/${APP_NAME}.app"
+for sidecar in "$APP_PKG_ROOT"/**/._*(ND); do
+    rm -f "$sidecar"
+done
+
+pkgbuild --analyze --root "$APP_PKG_ROOT" "$APP_COMPONENTS"
+/usr/libexec/PlistBuddy -c 'Set :0:BundleIsRelocatable false' "$APP_COMPONENTS"
+/usr/libexec/PlistBuddy -c 'Set :0:BundleIsVersionChecked true' "$APP_COMPONENTS"
+/usr/libexec/PlistBuddy -c 'Set :0:BundleHasStrictIdentifier true' "$APP_COMPONENTS"
+/usr/libexec/PlistBuddy -c 'Set :0:BundleOverwriteAction upgrade' "$APP_COMPONENTS"
+
+pkgbuild \
+    --root "$APP_PKG_ROOT" \
+    --component-plist "$APP_COMPONENTS" \
+    --identifier "app.vibevoice.oss.macos" \
+    --version "$APP_PKG_VERSION" \
+    --install-location "/Applications" \
+    --ownership recommended \
+    "$UNIFIED_PACKAGES/LinghanApp.pkg"
+
+cat > "$DISTRIBUTION_XML" <<EOF
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>Linghan / 灵翰</title>
+    <options customize="allow" require-scripts="false" hostArchitectures="arm64"/>
+    <choices-outline>
+        <line choice="app.vibevoice.oss.macos.choice"/>
+        <line choice="app.vibevoice.oss.inputmethod.choice"/>
+    </choices-outline>
+    <choice id="app.vibevoice.oss.macos.choice" title="Linghan" description="Menu bar dictation app installed to /Applications/Linghan.app" selected="true" enabled="false">
+        <pkg-ref id="app.vibevoice.oss.macos"/>
+    </choice>
+    <choice id="app.vibevoice.oss.inputmethod.choice" title="Linghan Pinyin Input Source" description="System Pinyin input source installed to /Library/Input Methods/VibeVoiceInputMethod.app" selected="true" enabled="true">
+        <pkg-ref id="app.vibevoice.oss.inputmethod.pinyin"/>
+    </choice>
+    <pkg-ref id="app.vibevoice.oss.macos" version="${APP_PKG_VERSION}" onConclusion="none">LinghanApp.pkg</pkg-ref>
+    <pkg-ref id="app.vibevoice.oss.inputmethod.pinyin" version="${PKG_VERSION}" onConclusion="logout">VibeVoiceInputMethod.pkg</pkg-ref>
+</installer-gui-script>
+EOF
+
+productbuild \
+    --distribution "$DISTRIBUTION_XML" \
+    --package-path "$UNIFIED_PACKAGES" \
+    "$UNIFIED_UNSIGNED"
+
+rm -f "$UNIFIED_PKG"
+if [[ -n "$INSTALLER_IDENTITY" ]]; then
+    productsign --sign "$INSTALLER_IDENTITY" "$UNIFIED_UNSIGNED" "$UNIFIED_PKG"
+else
+    mv "$UNIFIED_UNSIGNED" "$UNIFIED_PKG"
+fi
+
+pkgutil --expand-full "$UNIFIED_PKG" "$UNIFIED_EXPANDED"
+test -f "$UNIFIED_EXPANDED/Distribution"
+UNIFIED_APP_PAYLOAD="$UNIFIED_EXPANDED/LinghanApp.pkg/Payload/${APP_NAME}.app"
+UNIFIED_IMK_PAYLOAD="$UNIFIED_EXPANDED/VibeVoiceInputMethod.pkg/Payload/$INPUT_METHOD_BUNDLE_NAME"
+test -d "$UNIFIED_APP_PAYLOAD"
+test -d "$UNIFIED_IMK_PAYLOAD"
+codesign --verify --deep --strict "$UNIFIED_APP_PAYLOAD"
+codesign --verify --deep --strict "$UNIFIED_IMK_PAYLOAD"
 
 # Keep old development paths usable without registering a second application.
 # Never replace an unrelated app that happens to have the new product name.
@@ -412,3 +514,4 @@ fi
 echo "$APP"
 echo "$APPLICATIONS_APP"
 echo "$INPUT_METHOD_PKG"
+echo "$UNIFIED_PKG"

@@ -32,6 +32,9 @@ jobs:
           swift --version
           brew install librime
 
+      - name: Prepare sherpa-onnx runtime
+        run: zsh scripts/prepare-sherpa-onnx.sh
+
       # MLX and WhisperKit dominate a cold build; keep the resolved checkouts
       # and object files around so a PR run is minutes rather than tens of them.
       - name: Cache SwiftPM build

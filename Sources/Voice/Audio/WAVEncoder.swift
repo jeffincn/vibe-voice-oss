@@ -49,6 +49,88 @@ enum WAVEncoder {
             return samples[lower] + (samples[upper] - samples[lower]) * fraction
         }
     }
+
+    /// Decode a PCM16 RIFF/WAVE payload into mono Float samples (`-1.0 ... 1.0`),
+    /// resampling to `targetSampleRate` (default 16 kHz) when required.
+    static func decodePCM16Mono(wav: Data, targetSampleRate: Int = outputSampleRate) -> (samples: [Float], sampleRate: Int)? {
+        guard wav.count >= 44 else { return nil }
+        let bytes = [UInt8](wav)
+        guard bytes[0...3].elementsEqual("RIFF".utf8),
+              bytes[8...11].elementsEqual("WAVE".utf8) else {
+            return nil
+        }
+
+        func readUInt16(_ offset: Int) -> UInt16 {
+            UInt16(bytes[offset]) | (UInt16(bytes[offset + 1]) << 8)
+        }
+
+        func readUInt32(_ offset: Int) -> UInt32 {
+            UInt32(bytes[offset])
+                | (UInt32(bytes[offset + 1]) << 8)
+                | (UInt32(bytes[offset + 2]) << 16)
+                | (UInt32(bytes[offset + 3]) << 24)
+        }
+
+        var audioFormat: UInt16 = 0
+        var channels: Int = 0
+        var sampleRate: Int = 0
+        var bitsPerSample: Int = 0
+        var dataRange: Range<Int>?
+
+        var offset = 12
+        while offset + 8 <= bytes.count {
+            let chunkID = Array(bytes[offset..<(offset + 4)])
+            let chunkSize = Int(readUInt32(offset + 4))
+            let bodyStart = offset + 8
+            guard chunkSize >= 0, bodyStart <= bytes.count else { break }
+            let bodyEnd = min(bytes.count, bodyStart + chunkSize)
+
+            if chunkID.elementsEqual("fmt ".utf8), bodyEnd - bodyStart >= 16 {
+                audioFormat = readUInt16(bodyStart)
+                channels = Int(readUInt16(bodyStart + 2))
+                sampleRate = Int(readUInt32(bodyStart + 4))
+                bitsPerSample = Int(readUInt16(bodyStart + 14))
+            } else if chunkID.elementsEqual("data".utf8) {
+                dataRange = bodyStart..<bodyEnd
+            }
+
+            let paddedSize = chunkSize + (chunkSize & 1)
+            if offset + 8 + paddedSize <= offset { break }
+            offset += 8 + paddedSize
+        }
+
+        guard audioFormat == 1,
+              bitsPerSample == 16,
+              (1...2).contains(channels),
+              sampleRate > 0,
+              let dataRange else {
+            return nil
+        }
+
+        let bytesPerFrame = channels * 2
+        let frameCount = dataRange.count / bytesPerFrame
+        guard frameCount > 0 else { return ([], targetSampleRate) }
+
+        var mono = [Float]()
+        mono.reserveCapacity(frameCount)
+        let scale: Float = 1.0 / Float(Int16.max)
+        for frame in 0..<frameCount {
+            let base = dataRange.lowerBound + frame * bytesPerFrame
+            if channels == 1 {
+                let sample = Int16(bitPattern: readUInt16(base))
+                mono.append(Float(sample) * scale)
+            } else {
+                let left = Float(Int16(bitPattern: readUInt16(base))) * scale
+                let right = Float(Int16(bitPattern: readUInt16(base + 2))) * scale
+                mono.append((left + right) * 0.5)
+            }
+        }
+
+        if targetSampleRate > 0 && abs(Double(sampleRate) - Double(targetSampleRate)) > 0.5 {
+            return (resample(samples: mono, from: Double(sampleRate), to: Double(targetSampleRate)), targetSampleRate)
+        }
+        return (mono, sampleRate)
+    }
 }
 
 private extension Data {

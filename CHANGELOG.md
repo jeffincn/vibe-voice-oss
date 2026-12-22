@@ -1,7 +1,16 @@
 # Changelog
 
-## Unreleased
+## Linghan / 灵翰 0.9.1
 
+Dictation build 129 · Pinyin build 61 · macOS 15+ on Apple Silicon
+
+- **Lightweight default local ASR (SenseVoiceSmall int8):** Integrates `sherpa-onnx` SenseVoiceSmall int8 (~228 MB, fast CPU inference) as the default local engine with a multi-mirror resumable SHA-256 downloader (ModelScope → HF-Mirror → Hugging Face → GitHub Release) and zero-login setup. Qwen3-ASR (with pure-Swift `tokenizer.json` synthesis) and WhisperKit remain available as optional high-accuracy engines.
+- **Bundled Silero VAD CoreML:** Ships the parity-verified `silero_vad.mlmodelc` inside the app bundle and caches it across sessions so Voice Pipeline starts quickly without falling back to energy VAD.
+- **Real-time progressive live captions:** Voice Pipeline now decodes and revises partial captions continuously while speaking (~220 ms pacing for SenseVoiceSmall, 0.75 s pause lock-in, 12 s auto-commit). Push-to-Talk uses a tighter bounded sliding window with direct PCM → Float inference so long dictation stays responsive.
+- **Unified installer:** Builds `Linghan.pkg` bundling both Linghan.app and the Pinyin input source for single-step installation.
+- **Menu checkmarks:** Output language and role menus use native toggles so active selections display checkmarks clearly, with a one-click reset to original-only.
+- **Automatic paste reliability:** Dispatches paste directly via Accessibility `Edit → Paste` menu action when trusted (including Antigravity and other Electron/Chromium apps), self-verifies direct AX text insertion to fall back automatically without per-app lists, uses clean `CGEvent` `⌘V` flags, and surfaces clear Accessibility permission warnings in the menu bar and result banner.
+- **Stability fixes:** Makes `AudioCaptureService.stop()` non-blocking to prevent main-thread deadlocks, skips redundant default-input switches, aligns menu bar / HUD / IMK bridge stop and cancel handling with Voice Pipeline, and auto-dismisses failure HUDs.
 - **Build 120:** Check for stable releases from the menu or General settings. Update and restart using the verified Linghan ZIP, refreshing an installed Pinyin input source when necessary. Pause replacement during recording or transcription and roll back if the swap or launch fails.
 - **Build 119:** Install the developer build under Linghan.app so Finder and Launchpad can use the English and Chinese names.
 

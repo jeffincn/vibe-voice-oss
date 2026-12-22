@@ -44,7 +44,7 @@ actor PipelineASRService {
         let text: String
         let language: String?
         switch configuration.integratedEngine {
-        case .qwen3MLX:
+        case .senseVoiceOnnx, .qwen3MLX:
             let sampleResult = try await NativeASRClient.shared.transcribe(
                 samples: samples,
                 configuration: configuration,

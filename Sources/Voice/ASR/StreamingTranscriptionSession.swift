@@ -190,14 +190,17 @@ final class StreamingTranscriptionSession {
     /// the engine can transcribe well inside a caption refresh — not by a window size.
     private static func localStreamingParams(for config: TranscriptionConfiguration) -> LocalStreamingParams {
         let model = config.whisperKitModel.lowercased()
+        if config.integratedEngine == .senseVoiceOnnx {
+            return LocalStreamingParams(maxOpen: 10, keep: 2.5, minInterval: 220)
+        }
         if config.integratedEngine == .qwen3MLX {
-            return LocalStreamingParams(maxOpen: 25, keep: 6, minInterval: 600)
+            return LocalStreamingParams(maxOpen: 12, keep: 3.0, minInterval: 400)
         }
         if model.contains("tiny") {
-            return LocalStreamingParams(maxOpen: 30, keep: 6, minInterval: 350)
+            return LocalStreamingParams(maxOpen: 14, keep: 3.0, minInterval: 280)
         }
         // base (default streaming model) or small
-        return LocalStreamingParams(maxOpen: 30, keep: 6, minInterval: 450)
+        return LocalStreamingParams(maxOpen: 14, keep: 3.5, minInterval: 360)
     }
 
     /// Frames that arrive before the backend finishes opening are held, not dropped:

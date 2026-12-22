@@ -26,6 +26,23 @@ let rimeLinkerSettings: [LinkerSetting] = [
     .unsafeFlags(["-L\(homebrewRimePrefix)/lib", "-lrime"])
 ]
 
+let sherpaPrefix = ProcessInfo.processInfo.environment["VIBE_VOICE_SHERPA_PREFIX"]
+    ?? URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .appendingPathComponent("Vendor/sherpa-onnx")
+        .path
+let sherpaCSettings: [CSetting] = [
+    .unsafeFlags(["-I\(sherpaPrefix)/include"])
+]
+let sherpaLinkerSettings: [LinkerSetting] = [
+    .unsafeFlags([
+        "-L\(sherpaPrefix)/lib",
+        "-lsherpa-onnx-c-api",
+        "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
+        "-Xlinker", "-rpath", "-Xlinker", "\(sherpaPrefix)/lib",
+    ])
+]
+
 let package = Package(
     name: "VibeVoiceOSS",
     platforms: [.macOS(.v15)],
@@ -59,6 +76,13 @@ let package = Package(
             linkerSettings: rimeLinkerSettings
         ),
         .target(
+            name: "VibeVoiceSherpaOnnx",
+            path: "Sources/SherpaOnnx",
+            publicHeadersPath: "include",
+            cSettings: sherpaCSettings,
+            linkerSettings: sherpaLinkerSettings
+        ),
+        .target(
             name: "ObjCExceptionCatcher",
             path: "Sources/ObjCExceptionCatcher",
             publicHeadersPath: "include"
@@ -68,6 +92,7 @@ let package = Package(
             dependencies: [
                 "VibeVoiceShared",
                 "VibeVoicePinyin",
+                "VibeVoiceSherpaOnnx",
                 "ObjCExceptionCatcher",
                 .product(name: "ArgmaxOSS", package: "argmax-oss-swift"),
                 .product(name: "MLXASR", package: "mlx-swift-asr"),
