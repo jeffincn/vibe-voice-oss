@@ -54,7 +54,7 @@ jobs:
         run: |
           set -euo pipefail
           ZIP="Linghan-${TAG}.zip"
-          ditto --norsrc "dist/Vibe Voice OSS.app" "$RUNNER_TEMP/Linghan.app"
+          ditto --norsrc "dist/Linghan.app" "$RUNNER_TEMP/Linghan.app"
           codesign --verify --deep --strict "$RUNNER_TEMP/Linghan.app"
           ditto -c -k --norsrc --keepParent "$RUNNER_TEMP/Linghan.app" "dist/$ZIP"
           cp dist/VibeVoiceInputMethod.pkg "dist/Linghan-InputMethod-${TAG}.pkg"

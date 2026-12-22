@@ -2,7 +2,8 @@
 set -euo pipefail
 
 ROOT="${0:A:h:h}"
-APP_NAME="${VIBE_VOICE_APP_NAME:-Vibe Voice OSS}"
+# Finder only localizes a bundle whose filename matches the base display name.
+APP_NAME="${VIBE_VOICE_APP_NAME:-Linghan}"
 EXECUTABLE_NAME="VibeVoiceOSS"
 INPUT_METHOD_EXECUTABLE="VibeVoiceInputMethod"
 INPUT_METHOD_BUNDLE_NAME="VibeVoiceInputMethod.app"
@@ -310,9 +311,42 @@ PKG_PAYLOAD_IMK="$PKG_EXPANDED/Payload/$INPUT_METHOD_BUNDLE_NAME"
 test -d "$PKG_PAYLOAD_IMK"
 codesign --verify --deep --strict "$PKG_PAYLOAD_IMK"
 
-rm -rf "$APP"
+# Keep old development paths usable without registering a second application.
+# Never replace an unrelated app that happens to have the new product name.
+prepare_destination() {
+    local target="$1" bundle_id
+    if [[ "$APP_NAME" == Linghan && ( -e "$target" || -L "$target" ) ]]; then
+        bundle_id=$(plutil -extract CFBundleIdentifier raw "$target/Contents/Info.plist" 2>/dev/null || true)
+        if [[ -L "$target" || "$bundle_id" != app.vibevoice.oss.macos ]]; then
+            echo "error: refusing to replace unrelated destination: $target" >&2
+            return 1
+        fi
+    fi
+    rm -rf "$target"
+}
+
+link_legacy_path() {
+    local directory="$1" legacy="$1/Vibe Voice OSS.app" bundle_id
+    [[ "$APP_NAME" == Linghan ]] || return 0
+    if [[ -L "$legacy" ]]; then
+        [[ "$(readlink "$legacy")" == Linghan.app ]] || return 0
+    else
+        if [[ -e "$legacy" ]]; then
+            bundle_id=$(plutil -extract CFBundleIdentifier raw "$legacy/Contents/Info.plist" 2>/dev/null || true)
+            [[ "$bundle_id" == app.vibevoice.oss.macos ]] || return 0
+            "$LSREGISTER" -u "$legacy" >/dev/null 2>&1 || true
+            mv "$legacy" "$STAGING_DIR/old-${directory:t}.app"
+        fi
+        ln -s Linghan.app "$legacy"
+    fi
+    chflags -h hidden "$legacy"
+}
+
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+prepare_destination "$APP"
 mkdir -p "${APP:h}"
 ditto "$STAGED_APP" "$APP"
+link_legacy_path "${APP:h}"
 
 # CI packaging only needs dist/; set VIBE_VOICE_SKIP_INSTALL=1 to skip /Applications.
 if [[ -n "${VIBE_VOICE_SKIP_INSTALL:-}" ]]; then
@@ -325,9 +359,7 @@ fi
 
 # Keep /Applications copy in sync for Launch-at-Login and menu-bar daily use.
 APPLICATIONS_APP="/Applications/${APP_NAME}.app"
-if [[ -d "$APPLICATIONS_APP" || -L "$APPLICATIONS_APP" ]]; then
-    rm -rf "$APPLICATIONS_APP"
-fi
+prepare_destination "$APPLICATIONS_APP"
 ditto "$APP" "$APPLICATIONS_APP"
 xattr -cr "$APPLICATIONS_APP"
 if [[ -n "$IDENTITY" ]]; then
@@ -364,6 +396,9 @@ for bundle in "$APP" "$APPLICATIONS_APP"; do
         sleep 0.2
     done
 done
+link_legacy_path /Applications
+"$LSREGISTER" -f "$APPLICATIONS_APP"
+
 # Day-to-day iteration: once the .pkg has registered the input method under
 # /Library/Input Methods, overwrite that copy from this build and restart the
 # process. First-time install still needs the .pkg; set

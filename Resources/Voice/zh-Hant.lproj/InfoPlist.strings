@@ -1,0 +1,5 @@
+"CFBundleName" = "灵翰";
+"CFBundleDisplayName" = "灵翰";
+"NSAppleEventsUsageDescription" = "灵翰需要控制其他應用程式的權限，以便在無法直接寫入輸入框時，透過模擬貼上來插入文字。";
+"NSDocumentsFolderUsageDescription" = "灵翰會在「文件」資料夾中儲存本機語音辨識模型與 VAD 模型。";
+"NSMicrophoneUsageDescription" = "灵翰使用麥克風錄音，在本機辨識或透過你設定的轉寫服務進行辨識。";

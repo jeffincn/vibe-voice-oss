@@ -30,6 +30,8 @@ if [[ -z "$SOURCE_IMK" ]]; then
     # Prefer /Applications: dist/ under Documents can pick up File Provider
     # xattrs that make codesign --verify fail even though the payload is fine.
     for candidate in \
+        "/Applications/Linghan.app/Contents/Library/Input Methods/${INPUT_METHOD_BUNDLE_NAME}" \
+        "$ROOT/dist/Linghan.app/Contents/Library/Input Methods/${INPUT_METHOD_BUNDLE_NAME}" \
         "/Applications/Vibe Voice OSS.app/Contents/Library/Input Methods/${INPUT_METHOD_BUNDLE_NAME}" \
         "$ROOT/dist/Vibe Voice OSS.app/Contents/Library/Input Methods/${INPUT_METHOD_BUNDLE_NAME}"
     do

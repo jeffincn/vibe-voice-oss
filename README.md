@@ -33,10 +33,10 @@ Use Swift 6.2 or later with Xcode and its Metal toolchain. SwiftPM builds both e
 ```zsh
 brew install librime
 zsh scripts/build-app.sh
-open "/Applications/Vibe Voice OSS.app"
+open "/Applications/Linghan.app"
 ```
 
-Developer builds keep the existing file name `Vibe Voice OSS.app` in `dist/` and `/Applications`, and bundle ID `app.vibevoice.oss.macos`. For a fresh Pinyin install use `dist/VibeVoiceInputMethod.pkg`. The script uses a configured identity, a project signing certificate or Apple Development when available. Ad-hoc signing can require granting Accessibility again after each build.
+Developer builds install Linghan.app in dist/ and /Applications, with hidden compatibility links for the previous development paths. The bundle ID remains `app.vibevoice.oss.macos`. For a fresh Pinyin install use `dist/VibeVoiceInputMethod.pkg`. The script uses a configured identity, a project signing certificate or Apple Development when available. Ad-hoc signing can require granting Accessibility again after each build.
 
 ## Learning across dictation and Pinyin
 
