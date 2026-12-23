@@ -64,7 +64,7 @@ final class AudioRecorder: @unchecked Sendable {
     /// Safety ceiling (~30 min @ 16 kHz) so a forgotten session cannot exhaust memory.
     private let maxFinalSamples = 16_000 * 60 * 30
     private var sampleRate: Double = 48_000
-    private var activeDeviceName = "系统默认麦克风"
+    private(set) var activeDeviceName = "系统默认麦克风"
     private var resampler = StreamingResampler(inputRate: 48_000)
     private var pcmCarry = Data()
     private var smoothedBands = AudioBands.silent
@@ -87,9 +87,11 @@ final class AudioRecorder: @unchecked Sendable {
     /// `process()` on `processingQueue`. Never held while taking `sessionLock`.
     private let flowLock = NSLock()
     private var lastBufferAt: CFAbsoluteTime = 0
+    private var lastNonZeroBufferAt: CFAbsoluteTime = 0
     private var captureIsLive = false
     private var isRecovering = false
     private var recoveryCount = 0
+    private var zeroStreamRecoveryCount = 0
 
     private let watchdogQueue = DispatchQueue(label: "app.vibevoice.oss.audio-watchdog")
     private var watchdog: DispatchSourceTimer?
@@ -98,9 +100,11 @@ final class AudioRecorder: @unchecked Sendable {
     /// A buffer every ~20–100 ms is normal, so this only trips on a dead IO thread. Kept
     /// short because every millisecond before the restart is audio nobody gets back.
     private static let stallTimeout: CFAbsoluteTime = 0.45
+    private static let zeroSignalTimeout: CFAbsoluteTime = 1.5
     private static let watchdogInterval: TimeInterval = 0.15
     /// Enough to ride out a burst of route changes, few enough to stop a rebuild loop.
     private static let maxRecoveries = 12
+    private static let maxZeroSignalRecoveries = 2
 
     init() {
         AudioInputDevices.ensureDeviceChangeSubscription()
@@ -122,16 +126,22 @@ final class AudioRecorder: @unchecked Sendable {
         watchdog?.cancel()
     }
 
-    func deviceName(for uid: String) -> String {
-        AudioInputDevices.resolve(uid: uid)?.name ?? "未连接的麦克风"
+    func deviceName(for uid: String, preferredName: String = "") -> String {
+        if let resolved = AudioInputDevices.resolve(uid: uid, preferredName: preferredName) {
+            return resolved.name
+        }
+        let trimmed = preferredName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "未连接的麦克风" : "\(trimmed)（未连接）"
     }
 
-    func start(deviceUID: String = "") async throws {
+    func start(deviceUID: String = "", preferredDeviceName: String = "") async throws {
         guard await requestMicrophoneAccess() else {
             throw AudioRecorderError.microphoneDenied
         }
 
-        let requestedName = deviceUID.isEmpty ? "系统默认麦克风" : deviceUID
+        let requestedName = deviceUID.isEmpty
+            ? "系统默认麦克风"
+            : (preferredDeviceName.isEmpty ? deviceUID : preferredDeviceName)
 
         // A USB device that just reconnected (or woke from sleep) briefly exposes a
         // dead or transitioning HAL object. Re-resolve by UID on every attempt so a
@@ -141,7 +151,7 @@ final class AudioRecorder: @unchecked Sendable {
             if attempt > 0 {
                 try? await Task.sleep(for: .milliseconds(300))
             }
-            guard let device = AudioInputDevices.resolveLive(uid: deviceUID) else {
+            guard let device = AudioInputDevices.resolveLive(uid: deviceUID, preferredName: preferredDeviceName) else {
                 lastError = AudioInputDeviceError.unavailable(requestedName)
                 continue
             }
@@ -171,29 +181,37 @@ final class AudioRecorder: @unchecked Sendable {
         // Bluetooth HFP mics (e.g. DJI Mic Mini) often steal system output when opened.
         // Capture headphones first, then restore after binding input + starting the engine.
         let preservedOutput = AudioInputDevices.captureOutputRoute()
+        let currentDefault = AudioInputDevices.defaultInputDeviceID()
+        let needsDefaultSwitch = currentDefault != device.id
 
-        flowLock.withLock { recoveryCount = 0 }
+        flowLock.withLock {
+            recoveryCount = 0
+            zeroStreamRecoveryCount = 0
+        }
 
         // Only on the first switch of a session — a retry must not record the device we
         // just selected ourselves as the one to put back.
         sessionLock.withLock {
-            if preservedInputDeviceID == nil {
-                preservedInputDeviceID = AudioInputDevices.defaultInputDeviceID()
+            if needsDefaultSwitch && preservedInputDeviceID == nil {
+                preservedInputDeviceID = currentDefault
             }
             sessionInputDevice = device
         }
 
-        // Pin system default *input* before (re)creating the engine so the IO unit
-        // wakes up on the selected hardware. Changing the device then immediately
-        // calling installTap with a stale/zero format aborts in AVFAudio.
-        _ = AudioInputDevices.setDefaultInputDevice(device.id)
-        // Restoring headphones can flip a BT mic back to the built-in default — re-pin.
-        reassertSessionInput(afterOutputRestore: preservedOutput)
+        if needsDefaultSwitch {
+            // Pin system default *input* before (re)creating the engine so the IO unit
+            // wakes up on the selected hardware. Changing the device then immediately
+            // calling installTap with a stale/zero format aborts in AVFAudio.
+            _ = AudioInputDevices.setDefaultInputDevice(device.id)
+            // Restoring headphones can flip a BT mic back to the built-in default — re-pin.
+            reassertSessionInput(afterOutputRestore: preservedOutput)
+        }
 
         try await activateEngine(
             device: device,
             preservedOutput: preservedOutput,
-            keepCapturedAudio: false
+            keepCapturedAudio: false,
+            needsDefaultSwitch: needsDefaultSwitch
         )
     }
 
@@ -205,7 +223,8 @@ final class AudioRecorder: @unchecked Sendable {
     private func activateEngine(
         device: AudioInputDevice,
         preservedOutput: AudioOutputRouteSnapshot,
-        keepCapturedAudio: Bool
+        keepCapturedAudio: Bool,
+        needsDefaultSwitch: Bool
     ) async throws {
         let generation: Int = try sessionLock.withLock {
             tearDownEngineLocked()
@@ -264,16 +283,18 @@ final class AudioRecorder: @unchecked Sendable {
 
             beginFlowTrackingLocked()
 
-            // engine.start() often rebinds the AU to the system default — force the
-            // Settings selection again, then put headphones back without losing the mic.
-            try bindInputDeviceLocked(device)
-            reassertSessionInputLocked(afterOutputRestore: preservedOutput)
-            routeRestoreGeneration += 1
-            let restoreGeneration = routeRestoreGeneration
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(350))
-                guard restoreGeneration == self.routeRestoreGeneration else { return }
-                self.reassertSessionInput(afterOutputRestore: preservedOutput)
+            if needsDefaultSwitch {
+                // engine.start() often rebinds the AU to the system default — force the
+                // Settings selection again, then put headphones back without losing the mic.
+                try bindInputDeviceLocked(device)
+                reassertSessionInputLocked(afterOutputRestore: preservedOutput)
+                routeRestoreGeneration += 1
+                let restoreGeneration = routeRestoreGeneration
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(350))
+                    guard restoreGeneration == self.routeRestoreGeneration else { return }
+                    self.reassertSessionInput(afterOutputRestore: preservedOutput)
+                }
             }
         }
     }
@@ -298,10 +319,13 @@ final class AudioRecorder: @unchecked Sendable {
         if AudioInputDevices.defaultInputDeviceID() != device.id {
             _ = AudioInputDevices.setDefaultInputDevice(device.id)
         }
-        if let audioUnit = engine.inputNode.audioUnit,
-           AudioInputDevices.currentInputDeviceID(of: audioUnit) != device.id {
-            _ = try? AudioInputDevices.pinInputDevice(device, on: audioUnit)
-            boundDeviceID = device.id
+        if let audioUnit = engine.inputNode.audioUnit {
+            let current = AudioInputDevices.currentInputDeviceID(of: audioUnit)
+            let needsPin = current == nil || (current != device.id && !AudioInputDevices.isAggregate(deviceID: current!))
+            if needsPin {
+                _ = try? AudioInputDevices.pinInputDevice(device, on: audioUnit)
+                boundDeviceID = device.id
+            }
         }
     }
 
@@ -433,8 +457,10 @@ final class AudioRecorder: @unchecked Sendable {
     /// session. Nothing else notices — the recording just ends early, mid-sentence,
     /// while the UI still says it is recording.
     private func beginFlowTrackingLocked() {
+        let now = CFAbsoluteTimeGetCurrent()
         flowLock.withLock {
-            lastBufferAt = CFAbsoluteTimeGetCurrent()
+            lastBufferAt = now
+            lastNonZeroBufferAt = now
             captureIsLive = true
             isRecovering = false
         }
@@ -459,23 +485,30 @@ final class AudioRecorder: @unchecked Sendable {
         flowLock.withLock {
             captureIsLive = false
             lastBufferAt = 0
+            lastNonZeroBufferAt = 0
         }
     }
 
     private func checkCaptureFlow() {
         let now = CFAbsoluteTimeGetCurrent()
-        let stalledFor: CFAbsoluteTime? = flowLock.withLock {
+        let trigger: (gap: CFAbsoluteTime, zeroGap: CFAbsoluteTime)? = flowLock.withLock {
             guard captureIsLive, !isRecovering, lastBufferAt > 0 else { return nil }
             let gap = now - lastBufferAt
-            guard gap > Self.stallTimeout, recoveryCount < Self.maxRecoveries else { return nil }
+            let zeroGap = lastNonZeroBufferAt > 0 ? (now - lastNonZeroBufferAt) : 0
+            let stalled = gap > Self.stallTimeout && recoveryCount < Self.maxRecoveries
+            let deadZeroStream = zeroGap > Self.zeroSignalTimeout && zeroStreamRecoveryCount < Self.maxZeroSignalRecoveries
+            guard stalled || deadZeroStream else { return nil }
             isRecovering = true
             recoveryCount += 1
-            return gap
+            if deadZeroStream && !stalled {
+                zeroStreamRecoveryCount += 1
+            }
+            return (gap, zeroGap)
         }
-        guard let stalledFor else { return }
+        guard let trigger else { return }
 
         AudioRecorderLog.recorder.error(
-            "capture stalled for \(stalledFor, format: .fixed(precision: 2))s — restarting"
+            "capture stalled gap=\(trigger.gap, format: .fixed(precision: 2))s zeroGap=\(trigger.zeroGap, format: .fixed(precision: 2))s — restarting"
         )
         Task.detached { [weak self] in
             await self?.restartAfterStall()
@@ -493,13 +526,14 @@ final class AudioRecorder: @unchecked Sendable {
             // have replaced the device's HAL object.
             let device: AudioInputDevice? = sessionLock.withLock { sessionInputDevice }
             guard let device else { break }
-            let live = AudioInputDevices.resolveLive(uid: device.uid) ?? device
+            let live = AudioInputDevices.resolveLive(uid: device.uid, preferredName: device.name) ?? device
 
             do {
                 try await activateEngine(
                     device: live,
                     preservedOutput: AudioInputDevices.captureOutputRoute(),
-                    keepCapturedAudio: true
+                    keepCapturedAudio: true,
+                    needsDefaultSwitch: false
                 )
                 restarted = true
                 break
@@ -623,7 +657,14 @@ final class AudioRecorder: @unchecked Sendable {
         dispatchPrecondition(condition: .onQueue(processingQueue))
         let frameCount = mono.count
         guard frameCount > 0 else { return }
-        flowLock.withLock { lastBufferAt = CFAbsoluteTimeGetCurrent() }
+        let peak = mono.reduce(Float.zero) { max($0, abs($1)) }
+        let now = CFAbsoluteTimeGetCurrent()
+        flowLock.withLock {
+            lastBufferAt = now
+            if peak > 0 {
+                lastNonZeroBufferAt = now
+            }
+        }
 
         // Keep the resampler aligned with whatever format the tap actually delivers,
         // which is not always the format the engine reported at install time.
@@ -633,9 +674,9 @@ final class AudioRecorder: @unchecked Sendable {
 
         let meanSquare = mono.reduce(0) { $0 + $1 * $1 } / Float(frameCount)
         let rms = sqrt(meanSquare)
-        // Map typical speech (-45...-8 dBFS) into a useful, gently compressed 0...1 range.
+        // Map typical & quiet speech (-52...-8 dBFS) into a useful, gently compressed 0...1 range.
         let decibels = 20 * log10(max(rms, 0.000_01))
-        let normalizedLevel = max(0, min(1, (decibels + 45) / 37))
+        let normalizedLevel = max(0, min(1, (decibels + 52) / 44))
         activeHandlers.level?(normalizedLevel)
 
         let rawBands = AudioBandEstimator.estimate(samples: mono)

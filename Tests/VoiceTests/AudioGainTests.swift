@@ -32,4 +32,34 @@ final class AudioGainTests: XCTestCase {
         XCTAssertTrue(gain.isFinite)
         XCTAssertGreaterThanOrEqual(gain, 1)
     }
+
+    func testPipelineAGCRelaxesTowardUnityDuringSilence() {
+        var gain: Float = 5.0
+        for _ in 0..<25 {
+            gain = SpeechPipelineCoordinator.nextAGCGain(current: gain, rms: 0.000_2)
+        }
+        XCTAssertLessThan(gain, 1.6, "silence should relax AGC gain toward 1.0 instead of pumping noise")
+
+        var lowLevelGain: Float = 5.0
+        for _ in 0..<25 {
+            lowLevelGain = SpeechPipelineCoordinator.nextAGCGain(current: lowLevelGain, rms: 0.000_5)
+        }
+        XCTAssertLessThan(lowLevelGain, 1.6, "below noise gate hiss should not be boosted")
+    }
+
+    func testPipelineAGCBoostsQuietSpeech() {
+        var veryQuietGain: Float = 1.0
+        for _ in 0..<50 {
+            veryQuietGain = SpeechPipelineCoordinator.nextAGCGain(current: veryQuietGain, rms: 0.002)
+        }
+        XCTAssertGreaterThan(veryQuietGain, 6.0)
+        XCTAssertLessThanOrEqual(veryQuietGain, 10.0)
+
+        var quietGain: Float = 1.0
+        for _ in 0..<50 {
+            quietGain = SpeechPipelineCoordinator.nextAGCGain(current: quietGain, rms: 0.015)
+        }
+        XCTAssertGreaterThan(quietGain, 5.0)
+        XCTAssertLessThanOrEqual(quietGain, 10.0)
+    }
 }

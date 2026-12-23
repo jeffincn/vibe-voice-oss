@@ -58,6 +58,7 @@ private struct SettingsForm: View {
 
     @State private var pane: SettingsPane = .general
     @State private var inputDevices = AudioInputDevices.all()
+    @State private var outputDeviceName = AudioInputDevices.defaultOutputName()
     @State private var projectVocabularyMessage: String?
     @State private var personalLearning = PersonalVocabulary.shared.enabled
     @State private var confirmClear = false
@@ -75,7 +76,10 @@ private struct SettingsForm: View {
         }
         .background(AppChrome.canvas)
         .frame(minWidth: 820, idealWidth: 860, minHeight: 560, idealHeight: 640)
-        .onAppear { inputDevices = AudioInputDevices.all() }
+        .onAppear { refreshAudioDevices() }
+        .onReceive(NotificationCenter.default.publisher(for: .audioHardwareDevicesChanged)) { _ in
+            refreshAudioDevices()
+        }
     }
 
     // MARK: - Sidebar
@@ -360,6 +364,9 @@ private struct SettingsForm: View {
                 Toggle(L10n.t(.voicePipeline), isOn: $settings.voicePipelineEnabled)
                     .toggleStyle(.switch)
                     .disabled(!settings.isVoicePipelineAvailable)
+                    .onChange(of: settings.voicePipelineEnabled) { _, _ in
+                        appState.handleVoicePipelineSettingChanged(enabled: settings.effectiveVoicePipelineEnabled)
+                    }
                 if settings.isVoicePipelineAvailable {
                     caption(L10n.t(.voicePipelineCaption))
                     if settings.voicePipelineEnabled && VADService.availableBackend() == .energy {
@@ -385,6 +392,7 @@ private struct SettingsForm: View {
                         .pickerStyle(.menu)
                     }
                     caption(settings.integratedASREngine.caption)
+                    caption(DeviceModelAdvisor.current.hardwareSummaryLine)
                     switch settings.integratedASREngine {
                     case .senseVoiceOnnx:
                         caption(L10n.t(.senseVoiceDownloadCaption))
@@ -396,9 +404,45 @@ private struct SettingsForm: View {
                         caption(L10n.t(.currentModel, settings.qwenModelRepo))
                         caption(L10n.t(.modelFilesCaption))
                     case .whisperMLX:
-                        field(L10n.t(.settingsWhisperKitModel), text: $settings.whisperKitModel)
-                        caption(L10n.t(.currentModel, "WhisperKit · \(settings.whisperKitModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "tiny" : settings.whisperKitModel)"))
+                        let allowedPresets = DeviceModelAdvisor.current.allowedWhisperPresets
+                        let currentWhisperModel = AppSettings.normalizeWhisperKitModel(settings.whisperKitModel)
+                        let effectiveWhisperModel = currentWhisperModel.isEmpty
+                            ? IntegratedASREngine.whisperMLX.defaultModel
+                            : currentWhisperModel
+                        pickerRow(L10n.t(.settingsWhisperKitModel)) {
+                            Picker("", selection: Binding(
+                                get: { effectiveWhisperModel },
+                                set: {
+                                    settings.whisperKitModel = $0
+                                    appState.handleASRConfigurationChanged()
+                                }
+                            )) {
+                                ForEach(allowedPresets) { preset in
+                                    Text(preset.displayName).tag(preset.id)
+                                }
+                                if !allowedPresets.contains(where: { $0.id == effectiveWhisperModel }) {
+                                    let est = DeviceModelAdvisor.estimatedWhisperModelMB(effectiveWhisperModel)
+                                    Text("\(effectiveWhisperModel)（超出本机上限 · 约 \(DeviceModelAdvisor.formatSizeMB(est))）")
+                                        .tag(effectiveWhisperModel)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                        }
+                        caption(L10n.t(.currentModel, "WhisperKit · \(effectiveWhisperModel)"))
                         caption(L10n.t(.modelFilesCaption))
+                    }
+                    if case let .exceedsCeiling(estimatedMB, ceilingMB, recommended) = settings.activeLocalModelAssessment {
+                        warningCaption(
+                            "当前模型约 \(DeviceModelAdvisor.formatSizeMB(estimatedMB))，已超过本机交互听写上限（\(DeviceModelAdvisor.formatSizeMB(ceilingMB))），可能导致响应缓慢或识别卡顿。"
+                        )
+                        if settings.integratedASREngine == .whisperMLX {
+                            secondaryPill("切换到推荐模型（\(recommended)）") {
+                                settings.whisperKitModel = recommended
+                                appState.handleASRConfigurationChanged()
+                                appState.prepareLocalASRModel()
+                            }
+                        }
                     }
                     field("HF \(L10n.t(.settingsEndpoint))", text: $settings.hfEndpoint)
                     caption(L10n.t(.hfEndpointCaption))
@@ -738,18 +782,26 @@ private struct SettingsForm: View {
                         ForEach(inputDevices) { device in
                             Text(device.name).tag(device.uid)
                         }
+                        if !settings.inputDeviceUID.isEmpty,
+                           !inputDevices.contains(where: { $0.uid == settings.inputDeviceUID }) {
+                            let offlineName = settings.inputDeviceName.isEmpty ? settings.inputDeviceUID : settings.inputDeviceName
+                            Text("\(offlineName)（未连接）").tag(settings.inputDeviceUID)
+                        }
                     }
                     .labelsHidden()
                     .pickerStyle(.menu)
+                    .onChange(of: settings.inputDeviceUID) { _, _ in
+                        appState.handleInputDeviceChanged()
+                    }
                 }
 
-                labeledRow(L10n.t(.currentPlaybackOutput), AudioInputDevices.defaultOutputName())
+                labeledRow(L10n.t(.currentPlaybackOutput), outputDeviceName)
             }
 
             caption(L10n.t(.bluetoothAudioCaption))
 
             HStack(spacing: 10) {
-                secondaryPill(L10n.t(.bluetoothRefresh)) { inputDevices = AudioInputDevices.all() }
+                secondaryPill(L10n.t(.bluetoothRefresh)) { refreshAudioDevices() }
                 if !appState.connectionMessage.isEmpty {
                     Text(appState.connectionMessage)
                         .font(.system(size: 12))
@@ -937,6 +989,11 @@ private struct SettingsForm: View {
                 )
         }
         .buttonStyle(.plain)
+    }
+
+    private func refreshAudioDevices() {
+        inputDevices = AudioInputDevices.all()
+        outputDeviceName = AudioInputDevices.defaultOutputName()
     }
 
     private var defaultDeviceLabel: String {

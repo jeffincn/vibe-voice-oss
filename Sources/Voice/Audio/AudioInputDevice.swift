@@ -34,6 +34,10 @@ struct AudioOutputRouteSnapshot: Sendable {
     let systemOutputDeviceID: AudioDeviceID?
 }
 
+extension Notification.Name {
+    static let audioHardwareDevicesChanged = Notification.Name("app.vibevoice.oss.audioHardwareDevicesChanged")
+}
+
 enum AudioInputDevices {
     /// One-time subscription to system-object device changes. Menu-bar agents that
     /// never subscribe can be left with a stale HAL device table after a USB replug
@@ -44,6 +48,7 @@ enum AudioInputDevices {
         let selectors: [AudioObjectPropertySelector] = [
             kAudioHardwarePropertyDevices,
             kAudioHardwarePropertyDefaultInputDevice,
+            kAudioHardwarePropertyDefaultOutputDevice,
         ]
         for selector in selectors {
             var address = AudioObjectPropertyAddress(
@@ -56,8 +61,9 @@ enum AudioInputDevices {
                 &address,
                 queue
             ) { _, _ in
-                // Subscription itself is the point — it keeps this process's HAL
-                // state current so later enumerations return live device IDs.
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: .audioHardwareDevicesChanged, object: nil)
+                }
             }
         }
     }()
@@ -66,10 +72,10 @@ enum AudioInputDevices {
         _ = halSubscription
     }
 
-    /// Resolve by UID and confirm the HAL object is actually alive — a stale ID can
-    /// pass enumeration but fails every subsequent operation.
-    static func resolveLive(uid: String) -> AudioInputDevice? {
-        guard let device = resolve(uid: uid), isAlive(deviceID: device.id) else {
+    /// Resolve by UID (or unique preferred name fallback) and confirm the HAL object is
+    /// actually alive — a stale ID can pass enumeration but fails every subsequent operation.
+    static func resolveLive(uid: String, preferredName: String = "") -> AudioInputDevice? {
+        guard let device = resolve(uid: uid, preferredName: preferredName), isAlive(deviceID: device.id) else {
             return nil
         }
         return device
@@ -99,12 +105,32 @@ enum AudioInputDevices {
         .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
-    static func resolve(uid: String) -> AudioInputDevice? {
+    static func selectDevice(
+        from devices: [AudioInputDevice],
+        uid: String,
+        preferredName: String = "",
+        defaultID: AudioDeviceID?
+    ) -> AudioInputDevice? {
         if uid.isEmpty {
-            guard let defaultID = defaultInputDeviceID() else { return nil }
-            return all().first { $0.id == defaultID }
+            guard let defaultID else { return nil }
+            return devices.first { $0.id == defaultID }
         }
-        return all().first { $0.uid == uid }
+        if let exact = devices.first(where: { $0.uid == uid }) {
+            return exact
+        }
+        let trimmedName = preferredName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return nil }
+        let matches = devices.filter { $0.name == trimmedName }
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    static func resolve(uid: String, preferredName: String = "") -> AudioInputDevice? {
+        selectDevice(
+            from: all(),
+            uid: uid,
+            preferredName: preferredName,
+            defaultID: defaultInputDeviceID()
+        )
     }
 
     static func defaultInputDeviceID() -> AudioDeviceID? {
@@ -196,7 +222,9 @@ enum AudioInputDevices {
         guard isAlive(deviceID: device.id) else {
             throw AudioInputDeviceError.unavailable(device.name)
         }
-        let defaultPinned = setDefaultInputDevice(device.id)
+        let defaultPinned = defaultInputDeviceID() == device.id
+            ? true
+            : setDefaultInputDevice(device.id)
         guard let audioUnit else { return defaultPinned }
 
         var deviceID = device.id
@@ -232,6 +260,10 @@ enum AudioInputDevices {
         guard let transport = transportType(deviceID: deviceID) else { return false }
         return transport == kAudioDeviceTransportTypeBluetooth
             || transport == kAudioDeviceTransportTypeBluetoothLE
+    }
+
+    static func isAggregate(deviceID: AudioDeviceID) -> Bool {
+        transportType(deviceID: deviceID) == kAudioDeviceTransportTypeAggregate
     }
 
     static func transportType(deviceID: AudioDeviceID) -> AudioDevicePropertyID? {

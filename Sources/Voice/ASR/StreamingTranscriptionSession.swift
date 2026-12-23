@@ -153,7 +153,7 @@ final class StreamingTranscriptionSession {
     }
 
     /// Build a lighter config for streaming by substituting a fast model.
-    private static func streamingConfiguration(
+    static func streamingConfiguration(
         from config: TranscriptionConfiguration
     ) -> TranscriptionConfiguration {
         let target = config.whisperKitModel.lowercased()

@@ -152,6 +152,7 @@ final class AppState: ObservableObject {
     @Published private(set) var pasteAccess = PasteService.access()
     @Published private(set) var audioLevel: Float = 0
     @Published private(set) var audioBands: AudioBands = .silent
+    @Published private(set) var activeInputDeviceName = ""
     @Published private(set) var partialTranscript = ""
     @Published private(set) var stableTranscript = ""
     @Published private(set) var lastTranscript = ""
@@ -168,7 +169,17 @@ final class AppState: ObservableObject {
     let stageTiming = StageTimingStore()
     let tokenUsage = TokenUsageStore()
 
-    var inputDeviceName: String { recorder.deviceName(for: settings.inputDeviceUID) }
+    var inputDeviceName: String {
+        recorder.deviceName(for: settings.inputDeviceUID, preferredName: settings.inputDeviceName)
+    }
+
+    var activeASRModelBadge: String {
+        settings.activeASRModelBadge
+    }
+
+    var activeASRModelExceedsCeiling: Bool {
+        settings.activeLocalModelAssessment?.isOversized ?? false
+    }
 
     private let recorder = AudioRecorder()
     private let voicePipeline = SpeechPipelineCoordinator()
@@ -201,6 +212,7 @@ final class AppState: ObservableObject {
     private var isStartingRecording = false
     private var installingUpdate = false
     private var bootstrapTask: Task<Void, Never>?
+    private var asrConfigChangeTask: Task<Void, Never>?
     private var localASRPreparationID = UUID()
     private var localASRPreparationTask: Task<Void, Never>?
 
@@ -529,22 +541,44 @@ final class AppState: ObservableObject {
         phase = .transcribing // "starting" affordance while models/mic prepare
         recordingHUD.show()
         connectionMessage = L10n.t(.phaseTranscribing)
-        NSSound(named: "Tink")?.play()
 
         observeVoicePipeline()
 
         await voicePipeline.start(
             deviceUID: settings.inputDeviceUID,
+            preferredDeviceName: settings.inputDeviceName,
             configuration: settings.configuration
         )
         applyVoicePipelineState(voicePipeline.state)
         if case let .failed(message) = voicePipeline.state {
             voicePipelineSessionActive = false
+            activeInputDeviceName = ""
             connectionMessage = message
         } else if voicePipeline.isListening {
             voicePipelineSessionActive = true
+            activeInputDeviceName = voicePipeline.activeDeviceName
             connectionMessage = "\(L10n.t(.voicePipeline)) · \(L10n.t(.hudListening))（\(L10n.t(voicePipeline.vadUsesCoreML ? .vadBackendSilero : .vadBackendEnergy))）"
+            playStartChimeIfSafe()
         }
+    }
+
+    private func playStartChimeIfSafe() {
+        let candidateIDs = [
+            AudioInputDevices.resolve(uid: settings.inputDeviceUID, preferredName: settings.inputDeviceName)?.id,
+            AudioInputDevices.defaultOutputDeviceID(),
+            AudioInputDevices.defaultSystemOutputDeviceID(),
+        ]
+        if candidateIDs.contains(where: { id in id.map(AudioInputDevices.isBluetooth(deviceID:)) == true }) {
+            return
+        }
+        NSSound(named: "Tink")?.play()
+    }
+
+    func handleInputDeviceChanged() {
+        if voicePipelineSessionActive || voicePipeline.isListening || isStartingVoicePipeline {
+            stopVoicePipeline(deliver: false)
+        }
+        objectWillChange.send()
     }
 
     /// Mirror the coordinator's published values onto the HUD.
@@ -658,6 +692,7 @@ final class AppState: ObservableObject {
         voicePipeline.stop()
         isStartingVoicePipeline = false
         voicePipelineSessionActive = false
+        activeInputDeviceName = ""
         audioLevel = 0
         audioBands = .silent
         if deliver {
@@ -685,9 +720,9 @@ final class AppState: ObservableObject {
         // Multi-segment sessions: keep one line per VAD pause (plus sentence terminators).
         // Full-session re-ASR collapses pauses into one paragraph — only use it when we
         // have a single continuous utterance (0–1 segments).
+        let engine = settings.configuration.integratedEngine
         if segments.count <= 1,
-           (settings.configuration.integratedEngine == .senseVoiceOnnx
-               || settings.configuration.integratedEngine == .qwen3MLX),
+           (engine == .senseVoiceOnnx || engine == .qwen3MLX),
            sessionPCM.count >= 8_000 {
             phase = .transcribing
             connectionMessage = L10n.t(.phaseTranscribing)
@@ -698,17 +733,47 @@ final class AppState: ObservableObject {
                     configuration: settings.configuration,
                     priorContext: nil
                 )
-                text = Self.ensureSentenceTerminator(
-                    coherent.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                )
-                SpeechPipelineLog.coordinator.info(
-                    "session re-asr ok samples=\(sessionPCM.count) chars=\(text.count)"
-                )
+                let coherentText = coherent.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let existingCount = text.count
+                if !coherentText.isEmpty && (existingCount == 0 || coherentText.count * 2 >= existingCount) {
+                    text = Self.ensureSentenceTerminator(coherentText)
+                    SpeechPipelineLog.coordinator.info(
+                        "session re-asr ok samples=\(sessionPCM.count) chars=\(text.count)"
+                    )
+                } else {
+                    SpeechPipelineLog.coordinator.notice(
+                        "session re-asr discarded (collapsed \(existingCount) -> \(coherentText.count))"
+                    )
+                }
             } catch {
                 SpeechPipelineLog.coordinator.error(
                     "session re-asr failed, using captions: \(error.localizedDescription, privacy: .public)"
                 )
                 if text.isEmpty { text = polishedSegments }
+            }
+        } else if segments.isEmpty,
+                  text.isEmpty,
+                  engine == .whisperMLX,
+                  sessionPCM.count >= 8_000 {
+            phase = .transcribing
+            connectionMessage = L10n.t(.phaseTranscribing)
+            recordingHUD.show()
+            do {
+                let wav = WAVEncoder.encode(samples: sessionPCM, inputSampleRate: 16_000)
+                let fallbackText = try await NativeASRClient.shared.transcribe(
+                    wav: wav,
+                    configuration: settings.configuration
+                ).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !fallbackText.isEmpty {
+                    text = Self.ensureSentenceTerminator(fallbackText)
+                    SpeechPipelineLog.coordinator.info(
+                        "whisper fallback re-asr ok samples=\(sessionPCM.count) chars=\(text.count)"
+                    )
+                }
+            } catch {
+                SpeechPipelineLog.coordinator.error(
+                    "whisper fallback re-asr failed: \(error.localizedDescription, privacy: .public)"
+                )
             }
         } else if segments.count >= 2 {
             text = polishedSegments
@@ -904,11 +969,15 @@ final class AppState: ObservableObject {
 
         capturePasteTarget()
         do {
-            try await recorder.start(deviceUID: settings.inputDeviceUID)
+            try await recorder.start(
+                deviceUID: settings.inputDeviceUID,
+                preferredDeviceName: settings.inputDeviceName
+            )
             let plan = OutputModePlan(mode: outputMode, capabilities: settings.outputModeCapabilities)
             stageTiming.beginSession(promptTarget: plan.promptTargetLabel)
             stageTiming.enter(.recording)
             phase = .recording
+            activeInputDeviceName = recorder.activeDeviceName
             audioLevel = 0
             audioBands = .silent
             lastTranscript = ""
@@ -918,7 +987,7 @@ final class AppState: ObservableObject {
             transcriptCopied = false
             resultBanner.hide()
             recordingHUD.show()
-            NSSound(named: "Tink")?.play()
+            playStartChimeIfSafe()
 
             // Always run live captions while recording (subtitle UX), regardless of finalization mode.
             partialTranscript = ""
@@ -952,6 +1021,7 @@ final class AppState: ObservableObject {
             }
         } catch {
             recorder.cancel()
+            activeInputDeviceName = ""
             sessionOutputMode = nil
             phase = .failed(error.localizedDescription)
             recordingHUD.hide()
@@ -963,6 +1033,7 @@ final class AppState: ObservableObject {
         capturePasteTarget()
         do {
             let wav = try recorder.stop()
+            activeInputDeviceName = ""
             audioLevel = 0
             audioBands = .silent
             processingGeneration += 1
@@ -1004,6 +1075,7 @@ final class AppState: ObservableObject {
         } catch {
             streamingSession?.cancel()
             streamingSession = nil
+            activeInputDeviceName = ""
             sessionOutputMode = nil
             stageTiming.finishSession(outcome: .failed, message: error.localizedDescription)
             phase = .failed(error.localizedDescription)
@@ -1417,22 +1489,36 @@ final class AppState: ObservableObject {
     }
 
     func handleASRConfigurationChanged() {
+        asrConfigChangeTask?.cancel()
+        asrConfigChangeTask = nil
         bootstrapTask?.cancel()
         bootstrapTask = nil
         localASRPreparationTask?.cancel()
         localASRPreparationTask = nil
         localASRPreparationID = UUID()
         isPreparingLocalASRModel = false
-        if settings.asrBackend == .integrated {
-            Task {
-                await NativeASRClient.shared.cancelPreparation()
-                await MainActor.run {
-                    self.bootstrapLocalServicesIfNeeded()
-                }
-            }
-        } else {
+
+        if voicePipelineSessionActive || voicePipeline.isListening || isStartingVoicePipeline {
+            stopVoicePipeline(deliver: false)
+        } else if phase.isBusy {
+            cancelActiveSession()
+        }
+
+        let targetBackend = settings.asrBackend
+        let keepEngine: IntegratedASREngine? = targetBackend == .integrated ? settings.integratedASREngine : nil
+        if targetBackend != .integrated {
             localServiceStatus = .idle
-            Task { await NativeASRClient.shared.cancelPreparation() }
+        }
+        asrConfigChangeTask = Task { @MainActor [weak self] in
+            await NativeASRClient.shared.cancelPreparation()
+            await NativeASRClient.shared.unloadInactiveModels(keeping: keepEngine)
+            guard !Task.isCancelled, let self else { return }
+            self.asrConfigChangeTask = nil
+            if targetBackend == .integrated {
+                self.bootstrapLocalServicesIfNeeded()
+            } else {
+                self.localServiceStatus = .idle
+            }
         }
     }
 
@@ -1757,6 +1843,7 @@ final class AppState: ObservableObject {
             streamingSession?.cancel()
             streamingSession = nil
             recorder.cancel()
+            activeInputDeviceName = ""
             audioLevel = 0
             audioBands = .silent
             partialTranscript = ""
@@ -1839,7 +1926,10 @@ final class AppState: ObservableObject {
             isStartingRecording = true
             defer { isStartingRecording = false }
             do {
-                try await recorder.start(deviceUID: settings.inputDeviceUID)
+                try await recorder.start(
+                    deviceUID: settings.inputDeviceUID,
+                    preferredDeviceName: settings.inputDeviceName
+                )
                 recorder.cancel()
             } catch {
                 recorder.cancel()

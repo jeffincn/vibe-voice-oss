@@ -33,7 +33,8 @@ actor PipelineASRService {
     func transcribe(
         samples: [Float],
         configuration: TranscriptionConfiguration,
-        priorContext: String? = nil
+        priorContext: String? = nil,
+        isLivePartial: Bool = false
     ) async throws -> PipelineASRResult {
         guard configuration.backend == .integrated else {
             throw PipelineASRServiceError.apiBackendUnsupported
@@ -41,22 +42,14 @@ actor PipelineASRService {
         let started = CFAbsoluteTimeGetCurrent()
         let audioDuration = Double(samples.count) / 16_000.0
 
-        let text: String
-        let language: String?
-        switch configuration.integratedEngine {
-        case .senseVoiceOnnx, .qwen3MLX:
-            let sampleResult = try await NativeASRClient.shared.transcribe(
-                samples: samples,
-                configuration: configuration,
-                priorContext: priorContext
-            )
-            text = sampleResult.text
-            language = sampleResult.language
-        case .whisperMLX:
-            let wav = WAVEncoder.encode(samples: samples, inputSampleRate: 16_000)
-            text = try await NativeASRClient.shared.transcribe(wav: wav, configuration: configuration)
-            language = configuration.language
-        }
+        let sampleResult = try await NativeASRClient.shared.transcribe(
+            samples: samples,
+            configuration: configuration,
+            priorContext: configuration.integratedEngine == .whisperMLX ? nil : priorContext,
+            isLivePartial: isLivePartial
+        )
+        let text = sampleResult.text
+        let language = sampleResult.language
 
         let latency = CFAbsoluteTimeGetCurrent() - started
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)

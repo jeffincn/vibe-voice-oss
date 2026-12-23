@@ -44,4 +44,11 @@ final class SenseVoiceTests: XCTestCase {
         XCTAssertEqual(SenseVoiceModelManifest.normalizedLanguage("yue"), "yue")
         XCTAssertEqual(SenseVoiceModelManifest.normalizedLanguage("ko"), "ko")
     }
+
+    func testUnloadInactiveModelsRunsCleanly() async {
+        await NativeASRClient.shared.unloadInactiveModels(keeping: .senseVoiceOnnx)
+        await NativeASRClient.shared.unloadInactiveModels(keeping: .qwen3MLX)
+        await NativeASRClient.shared.unloadInactiveModels(keeping: .whisperMLX)
+        await NativeASRClient.shared.unloadInactiveModels(keeping: nil)
+    }
 }

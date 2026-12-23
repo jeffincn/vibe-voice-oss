@@ -188,7 +188,7 @@ enum IntegratedASREngine: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .senseVoiceOnnx: SenseVoiceModelManifest.directoryName
         case .qwen3MLX: "Qwen3-ASR-0.6B-6bit"
-        case .whisperMLX: "tiny"
+        case .whisperMLX: DeviceModelAdvisor.current.recommendedWhisperModel
         }
     }
 
@@ -276,6 +276,7 @@ final class AppSettings: ObservableObject {
         static let prompt = "prompt"
         static let apiKey = "apiKey"
         static let inputDeviceUID = "inputDeviceUID"
+        static let inputDeviceName = "inputDeviceName"
         static let launchAtLogin = "launchAtLogin"
         static let targetLanguageID = "targetLanguageID"
         static let targetLanguageIDs = "targetLanguageIDs"
@@ -353,7 +354,18 @@ final class AppSettings: ObservableObject {
     @Published var apiKey: String {
         didSet { KeychainStore.set(apiKey, account: .asrAPIKey) }
     }
-    @Published var inputDeviceUID: String { didSet { save(inputDeviceUID, for: Key.inputDeviceUID) } }
+    @Published var inputDeviceUID: String {
+        didSet {
+            save(inputDeviceUID, for: Key.inputDeviceUID)
+            if inputDeviceUID.isEmpty {
+                if !inputDeviceName.isEmpty { inputDeviceName = "" }
+            } else if let resolved = AudioInputDevices.resolve(uid: inputDeviceUID),
+                      inputDeviceName != resolved.name {
+                inputDeviceName = resolved.name
+            }
+        }
+    }
+    @Published var inputDeviceName: String { didSet { save(inputDeviceName, for: Key.inputDeviceName) } }
     @Published var launchAtLogin: Bool { didSet { defaults.set(launchAtLogin, forKey: Key.launchAtLogin) } }
     /// Legacy single-language preference, retained so existing installations migrate cleanly.
     @Published var targetLanguageID: String {
@@ -661,11 +673,26 @@ final class AppSettings: ObservableObject {
             legacyKey: Key.apiKey
         )
         apiKey = resolvedASRKey
-        inputDeviceUID = KeychainStore.coalesceString(
+        let resolvedInputUID = KeychainStore.coalesceString(
             defaults: defaults,
             key: Key.inputDeviceUID,
             fallback: ""
         )
+        inputDeviceUID = resolvedInputUID
+        let storedInputName = KeychainStore.coalesceString(
+            defaults: defaults,
+            key: Key.inputDeviceName,
+            fallback: ""
+        )
+        if !resolvedInputUID.isEmpty && storedInputName.isEmpty {
+            let resolvedName = AudioInputDevices.resolve(uid: resolvedInputUID)?.name ?? ""
+            inputDeviceName = resolvedName
+            if !resolvedName.isEmpty {
+                defaults.set(resolvedName, forKey: Key.inputDeviceName)
+            }
+        } else {
+            inputDeviceName = storedInputName
+        }
         launchAtLogin = defaults.bool(forKey: Key.launchAtLogin)
         let storedTarget = defaults.string(forKey: Key.targetLanguageID) ?? TargetLanguage.none.id
         let migratedFromPromptOption = storedTarget == "prompt"
@@ -925,6 +952,18 @@ final class AppSettings: ObservableObject {
     func clearTargetLanguages() {
         targetLanguageIDs = []
         includeOriginalOutput = true
+    }
+
+    var activeASRModelBadge: String {
+        DeviceModelAdvisor.hudBadge(for: configuration)
+    }
+
+    var activeLocalModelAssessment: ModelCeilingAssessment? {
+        guard asrBackend == .integrated else { return nil }
+        return DeviceModelAdvisor.current.assess(
+            engine: integratedASREngine,
+            whisperModel: whisperKitModel
+        )
     }
 
     var configuration: TranscriptionConfiguration {

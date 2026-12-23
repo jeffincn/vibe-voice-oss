@@ -209,15 +209,15 @@ final class VADService: @unchecked Sendable {
     }
 
     private func inferProbability(_ window: [Float]) -> Float {
-        let energy = energyProbability(window)
         if usesCoreML, let model {
             if let silero = inferSilero(model: model, chunk: window) {
-                // Prefer Silero; keep a small energy floor so quiet speech still endpoints.
-                return max(silero, energy * 0.85)
+                return silero
             }
+            let energy = energyProbability(window)
             SpeechPipelineLog.vad.error("Silero infer returned nil; using energy=\(energy, format: .fixed(precision: 3))")
+            return energy
         }
-        return energy
+        return energyProbability(window)
     }
 
     /// Silero v5 CoreML: audio=[64 context + 512 chunk], carrying LSTM h/c across calls.

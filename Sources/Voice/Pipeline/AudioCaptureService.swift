@@ -68,6 +68,55 @@ final class AudioCaptureService: @unchecked Sendable {
     private var engineGeneration = 0
     private var boundDeviceID: AudioDeviceID?
 
+    /// Capture-liveness state, read by the watchdog from its own queue and written by
+    /// `process()` on `processingQueue`. Never held while taking `sessionLock`.
+    private let flowLock = NSLock()
+    private var lastBufferAt: CFAbsoluteTime = 0
+    private var lastNonZeroBufferAt: CFAbsoluteTime = 0
+    private var captureIsLive = false
+    private var isRecovering = false
+    private var recoveryCount = 0
+    private var zeroStreamRecoveryCount = 0
+    private var activeStartToken: UInt64 = 0
+
+    private let watchdogQueue = DispatchQueue(label: "app.vibevoice.oss.pipeline-watchdog")
+    private var watchdog: DispatchSourceTimer?
+    private var configurationObserver: NSObjectProtocol?
+
+    private static let stallTimeout: CFAbsoluteTime = 0.45
+    private static let zeroSignalTimeout: CFAbsoluteTime = 1.5
+    private static let watchdogInterval: TimeInterval = 0.15
+    private static let maxRecoveries = 12
+    private static let maxZeroSignalRecoveries = 2
+
+    init() {
+        AudioInputDevices.ensureDeviceChangeSubscription()
+        configurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: nil,
+            queue: nil
+        ) { [weak self] note in
+            guard let self else { return }
+            if self.sessionLock.try() {
+                let isCurrentEngine = note.object == nil || (note.object as AnyObject?) === self.engine
+                self.sessionLock.unlock()
+                guard isCurrentEngine else { return }
+            }
+            SpeechPipelineLog.capture.notice("pipeline engine configuration changed")
+            self.checkCaptureFlow()
+            self.watchdogQueue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                self?.checkCaptureFlow()
+            }
+        }
+    }
+
+    deinit {
+        if let configurationObserver {
+            NotificationCenter.default.removeObserver(configurationObserver)
+        }
+        watchdog?.cancel()
+    }
+
     var isVoiceProcessingEnabled: Bool { voiceProcessing.isEnabled }
     var voiceProcessingError: String? { voiceProcessing.lastErrorDescription }
 
@@ -75,15 +124,24 @@ final class AudioCaptureService: @unchecked Sendable {
         cancelLock.withLock { cancelGeneration == token }
     }
 
-    func start(deviceUID: String = "", enableVoiceProcessing: Bool = true) async throws {
+    func start(
+        deviceUID: String = "",
+        preferredDeviceName: String = "",
+        enableVoiceProcessing: Bool = true
+    ) async throws {
         preferVoiceProcessing = enableVoiceProcessing
         AudioInputDevices.ensureDeviceChangeSubscription()
         guard await requestMicrophoneAccess() else {
             throw AudioCaptureServiceError.microphoneDenied
         }
 
-        let startToken = cancelLock.withLock { cancelGeneration }
-        let requestedName = deviceUID.isEmpty ? "系统默认麦克风" : deviceUID
+        let startToken = cancelLock.withLock {
+            cancelGeneration &+= 1
+            return cancelGeneration
+        }
+        let requestedName = deviceUID.isEmpty
+            ? "系统默认麦克风"
+            : (preferredDeviceName.isEmpty ? deviceUID : preferredDeviceName)
 
         // Same stale-HAL defense as AudioRecorder: re-resolve a live AudioDeviceID
         // on each attempt and retry binds that hit a dead handle after USB replug.
@@ -98,7 +156,7 @@ final class AudioCaptureService: @unchecked Sendable {
                     throw CancellationError()
                 }
             }
-            guard let device = AudioInputDevices.resolveLive(uid: deviceUID) else {
+            guard let device = AudioInputDevices.resolveLive(uid: deviceUID, preferredName: preferredDeviceName) else {
                 lastError = AudioInputDeviceError.unavailable(requestedName)
                 continue
             }
@@ -132,6 +190,11 @@ final class AudioCaptureService: @unchecked Sendable {
         let preservedOutput = AudioInputDevices.captureOutputRoute()
         let currentDefault = AudioInputDevices.defaultInputDeviceID()
         let needsDefaultSwitch = currentDefault != device.id
+        flowLock.withLock {
+            recoveryCount = 0
+            zeroStreamRecoveryCount = 0
+            activeStartToken = startToken
+        }
         // Only on the first switch of a session — a retry must not record the device we
         // just selected ourselves as the one to put back.
         sessionLock.withLock {
@@ -146,6 +209,20 @@ final class AudioCaptureService: @unchecked Sendable {
             reassertSessionInput(afterOutputRestore: preservedOutput)
         }
 
+        try await activateEngine(
+            device: device,
+            preservedOutput: preservedOutput,
+            startToken: startToken,
+            needsDefaultSwitch: needsDefaultSwitch
+        )
+    }
+
+    private func activateEngine(
+        device: AudioInputDevice,
+        preservedOutput: AudioOutputRouteSnapshot,
+        startToken: UInt64,
+        needsDefaultSwitch: Bool
+    ) async throws {
         let generation: Int = try sessionLock.withLock {
             guard isStartActive(startToken) else { throw CancellationError() }
             tearDownEngineLocked()
@@ -162,7 +239,7 @@ final class AudioCaptureService: @unchecked Sendable {
 
         try sessionLock.withLock {
             guard isStartActive(startToken) else { throw CancellationError() }
-            guard generation == engineGeneration else {
+            guard generation == engineGeneration, sessionInputDevice != nil else {
                 throw AudioCaptureServiceError.invalidInputFormat(device: device.name)
             }
             try bindInputDeviceLocked(device)
@@ -204,6 +281,8 @@ final class AudioCaptureService: @unchecked Sendable {
                 throw CancellationError()
             }
 
+            beginFlowTrackingLocked(startToken: startToken)
+
             if needsDefaultSwitch {
                 // engine.start() often rebinds the AU to the system default — force the
                 // Settings selection again, then put headphones back without losing the mic.
@@ -225,7 +304,10 @@ final class AudioCaptureService: @unchecked Sendable {
     }
 
     func stop() {
-        cancelLock.withLock { cancelGeneration &+= 1 }
+        let stopToken = cancelLock.withLock {
+            cancelGeneration &+= 1
+            return cancelGeneration
+        }
         // Clear handlers without blocking the caller (often @MainActor).
         processingQueue.async { [weak self] in
             self?.activeHandlers = Handlers()
@@ -235,18 +317,30 @@ final class AudioCaptureService: @unchecked Sendable {
         if sessionLock.try() {
             tearDownEngineLocked()
             sessionInputDevice = nil
+            let preserved = preservedInputDeviceID
+            preservedInputDeviceID = nil
             sessionLock.unlock()
-            teardownQueue.async { [weak self] in
-                self?.restoreSystemInputRoute()
+            if let preserved {
+                teardownQueue.async { [weak self] in
+                    guard let self, self.isStartActive(stopToken) else { return }
+                    let stillStopped = self.sessionLock.withLock { self.sessionInputDevice == nil }
+                    guard stillStopped else { return }
+                    AudioInputDevices.restoreInputRoute(preserved)
+                }
             }
         } else {
             teardownQueue.async { [weak self] in
                 guard let self else { return }
-                self.sessionLock.withLock {
+                let preserved: AudioDeviceID? = self.sessionLock.withLock {
+                    guard self.isStartActive(stopToken) else { return nil }
                     self.tearDownEngineLocked()
                     self.sessionInputDevice = nil
+                    defer { self.preservedInputDeviceID = nil }
+                    return self.preservedInputDeviceID
                 }
-                self.restoreSystemInputRoute()
+                if let preserved, self.isStartActive(stopToken) {
+                    AudioInputDevices.restoreInputRoute(preserved)
+                }
             }
         }
         SpeechPipelineLog.capture.info("capture stopped")
@@ -263,10 +357,16 @@ final class AudioCaptureService: @unchecked Sendable {
     private func reassertSessionInputLocked(afterOutputRestore snapshot: AudioOutputRouteSnapshot) {
         _ = AudioInputDevices.restoreOutputRoute(snapshot)
         guard let device = sessionInputDevice else { return }
-        _ = AudioInputDevices.setDefaultInputDevice(device.id)
+        if AudioInputDevices.defaultInputDeviceID() != device.id {
+            _ = AudioInputDevices.setDefaultInputDevice(device.id)
+        }
         if let audioUnit = engine.inputNode.audioUnit {
-            _ = try? AudioInputDevices.pinInputDevice(device, on: audioUnit)
-            boundDeviceID = device.id
+            let current = AudioInputDevices.currentInputDeviceID(of: audioUnit)
+            let needsPin = current == nil || (current != device.id && !AudioInputDevices.isAggregate(deviceID: current!))
+            if needsPin {
+                _ = try? AudioInputDevices.pinInputDevice(device, on: audioUnit)
+                boundDeviceID = device.id
+            }
         }
     }
 
@@ -274,6 +374,10 @@ final class AudioCaptureService: @unchecked Sendable {
         let input = engine.inputNode
         guard let audioUnit = input.audioUnit else {
             throw AudioInputDeviceError.cannotSelect(device.name, -1)
+        }
+        guard AudioInputDevices.currentInputDeviceID(of: audioUnit) != device.id else {
+            boundDeviceID = device.id
+            return
         }
         _ = try AudioInputDevices.pinInputDevice(device, on: audioUnit)
         boundDeviceID = device.id
@@ -358,14 +462,147 @@ final class AudioCaptureService: @unchecked Sendable {
         dispatchPrecondition(condition: .onQueue(processingQueue))
         let (samples, rms) = converter.convert(mono: mono, tapRate: tapRate)
         guard !samples.isEmpty else { return }
+        let peak = samples.reduce(Float.zero) { max($0, abs($1)) }
+        let now = CFAbsoluteTimeGetCurrent()
+        flowLock.withLock {
+            lastBufferAt = now
+            if peak > 0 {
+                lastNonZeroBufferAt = now
+            }
+        }
 
         let decibels = 20 * log10(max(rms, 0.000_01))
-        let normalizedLevel = max(0, min(1, (decibels + 45) / 37))
+        let normalizedLevel = max(0, min(1, (decibels + 52) / 44))
         activeHandlers.level?(normalizedLevel)
         if let bands = activeHandlers.bands {
             bands(AudioBandEstimator.estimate(samples: samples))
         }
         activeHandlers.samples?(samples, rms)
+    }
+
+    // MARK: - Stall detection
+
+    private func beginFlowTrackingLocked(startToken: UInt64) {
+        let now = CFAbsoluteTimeGetCurrent()
+        flowLock.withLock {
+            lastBufferAt = now
+            lastNonZeroBufferAt = now
+            captureIsLive = true
+            isRecovering = false
+            activeStartToken = startToken
+        }
+
+        watchdog?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: watchdogQueue)
+        timer.schedule(
+            deadline: .now() + Self.stallTimeout,
+            repeating: Self.watchdogInterval,
+            leeway: .milliseconds(50)
+        )
+        timer.setEventHandler { [weak self] in
+            self?.checkCaptureFlow()
+        }
+        watchdog = timer
+        timer.activate()
+    }
+
+    private func endFlowTrackingLocked() {
+        watchdog?.cancel()
+        watchdog = nil
+        flowLock.withLock {
+            captureIsLive = false
+            lastBufferAt = 0
+            lastNonZeroBufferAt = 0
+        }
+    }
+
+    private func checkCaptureFlow() {
+        let engineStopped: Bool
+        let deviceDrifted: Bool
+        if sessionLock.try() {
+            engineStopped = !engine.isRunning
+            if let expected = sessionInputDevice,
+               let audioUnit = engine.inputNode.audioUnit,
+               let current = AudioInputDevices.currentInputDeviceID(of: audioUnit) {
+                deviceDrifted = (current != expected.id) && !AudioInputDevices.isAggregate(deviceID: current)
+            } else {
+                deviceDrifted = false
+            }
+            sessionLock.unlock()
+        } else {
+            engineStopped = false
+            deviceDrifted = false
+        }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        let trigger: (gap: CFAbsoluteTime, zeroGap: CFAbsoluteTime, startToken: UInt64, engineStopped: Bool, deviceDrifted: Bool)? = flowLock.withLock {
+            guard captureIsLive, !isRecovering, lastBufferAt > 0 else { return nil }
+            let gap = now - lastBufferAt
+            let zeroGap = lastNonZeroBufferAt > 0 ? (now - lastNonZeroBufferAt) : 0
+            let stalled = (gap > Self.stallTimeout || engineStopped || deviceDrifted) && recoveryCount < Self.maxRecoveries
+            let deadZeroStream = zeroGap > Self.zeroSignalTimeout && zeroStreamRecoveryCount < Self.maxZeroSignalRecoveries
+            guard stalled || deadZeroStream else {
+                return nil
+            }
+            isRecovering = true
+            recoveryCount += 1
+            if deadZeroStream && !stalled {
+                zeroStreamRecoveryCount += 1
+            }
+            return (gap, zeroGap, activeStartToken, engineStopped, deviceDrifted)
+        }
+        guard let trigger else { return }
+
+        SpeechPipelineLog.capture.error(
+            "pipeline capture stalled gap=\(trigger.gap, format: .fixed(precision: 2))s zeroGap=\(trigger.zeroGap, format: .fixed(precision: 2))s engineStopped=\(trigger.engineStopped) deviceDrifted=\(trigger.deviceDrifted) — restarting"
+        )
+        Task.detached { [weak self] in
+            await self?.restartAfterStall(startToken: trigger.startToken)
+        }
+    }
+
+    private func restartAfterStall(startToken: UInt64) async {
+        var restarted = false
+        for attempt in 0..<3 {
+            guard isStartActive(startToken) else {
+                flowLock.withLock { isRecovering = false }
+                return
+            }
+            if attempt > 0 {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard isStartActive(startToken) else {
+                    flowLock.withLock { isRecovering = false }
+                    return
+                }
+            }
+            let device: AudioInputDevice? = sessionLock.withLock { sessionInputDevice }
+            guard let device else { break }
+            let live = AudioInputDevices.resolveLive(uid: device.uid, preferredName: device.name) ?? device
+
+            do {
+                try await activateEngine(
+                    device: live,
+                    preservedOutput: AudioInputDevices.captureOutputRoute(),
+                    startToken: startToken,
+                    needsDefaultSwitch: false
+                )
+                restarted = true
+                break
+            } catch {
+                SpeechPipelineLog.capture.error(
+                    "pipeline capture restart attempt \(attempt + 1) failed: \(error.localizedDescription, privacy: .public)"
+                )
+                sessionLock.withLock { tearDownEngineLocked() }
+            }
+        }
+
+        if restarted {
+            let count = flowLock.withLock { recoveryCount }
+            SpeechPipelineLog.capture.notice("pipeline capture restarted (recovery #\(count))")
+        } else {
+            flowLock.withLock { isRecovering = false }
+            SpeechPipelineLog.capture.error("pipeline capture restart gave up")
+        }
     }
 
     private func waitForValidHardwareFormat(
@@ -398,6 +635,7 @@ final class AudioCaptureService: @unchecked Sendable {
         routeRestoreGeneration += 1
         engineGeneration += 1
         boundDeviceID = nil
+        endFlowTrackingLocked()
         if engine.isRunning {
             engine.stop()
         }

@@ -40,6 +40,53 @@ actor NativeASRClient {
     private var preparationTask: Task<NativeASRPreparationResult, Error>?
     private var preparationKey = ""
     private var preparationID = UUID()
+    /// FIFO inference turnstile preventing actor reentrancy from overlapping MLX/CoreML decodes.
+    private var isTranscribing = false
+    private var transcribeWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private func withExclusiveInference<T: Sendable>(_ operation: () async throws -> T) async throws -> T {
+        if isTranscribing {
+            await withCheckedContinuation { continuation in
+                transcribeWaiters.append(continuation)
+            }
+        } else {
+            isTranscribing = true
+        }
+        defer {
+            if let next = transcribeWaiters.first {
+                transcribeWaiters.removeFirst()
+                // Keep isTranscribing = true across handoff so no third caller barges in.
+                next.resume()
+            } else {
+                isTranscribing = false
+            }
+        }
+        try Task.checkCancellation()
+        return try await operation()
+    }
+
+    func unloadInactiveModels(keeping activeEngine: IntegratedASREngine?) {
+        if activeEngine != .senseVoiceOnnx {
+            senseVoiceRecognizer = nil
+            senseVoiceCacheKey = ""
+        }
+        if activeEngine != .qwen3MLX {
+            qwenModel = nil
+            qwenModelPath = ""
+        }
+        if activeEngine != .whisperMLX {
+            whisperKit = nil
+            whisperModel = ""
+            streamingWhisperKit = nil
+            streamingWhisperModel = ""
+        }
+    }
+
+    func hasLocalWhisperKitModel(_ modelName: String) -> Bool {
+        let normalized = AppSettings.normalizeWhisperKitModel(modelName)
+        guard !normalized.isEmpty else { return false }
+        return hasRequiredWhisperKitFiles(in: localWhisperKitFolder(modelName: normalized))
+    }
 
     // Keep personal terms out of TranscriptionConfiguration: it is also
     // serialized by API clients and can be reused for connection tests.
@@ -52,68 +99,85 @@ actor NativeASRClient {
     }
 
     func transcribe(wav: Data, configuration: TranscriptionConfiguration) async throws -> String {
-        let audioURL = try writeJobWAV(wav)
-        defer { try? FileManager.default.removeItem(at: audioURL.deletingLastPathComponent()) }
+        try await withExclusiveInference {
+            let audioURL = try writeJobWAV(wav)
+            defer { try? FileManager.default.removeItem(at: audioURL.deletingLastPathComponent()) }
 
-        switch configuration.integratedEngine {
-        case .senseVoiceOnnx:
-            guard let decoded = WAVEncoder.decodePCM16Mono(wav: wav, targetSampleRate: 16_000) else {
-                throw TranscriptionError.localRuntime("无法解码录音 WAV 数据。")
+            switch configuration.integratedEngine {
+            case .senseVoiceOnnx:
+                guard let decoded = WAVEncoder.decodePCM16Mono(wav: wav, targetSampleRate: 16_000) else {
+                    throw TranscriptionError.localRuntime("无法解码录音 WAV 数据。")
+                }
+                let recognizer = try await loadSenseVoice(configuration: configuration, waitForPreparation: true)
+                return try recognizer.transcribe(samples: decoded.samples, sampleRate: decoded.sampleRate)
+            case .qwen3MLX:
+                return try await transcribeWithQwen(audioURL: audioURL, configuration: configuration)
+            case .whisperMLX:
+                return try await transcribeWithWhisperKit(audioURL: audioURL, configuration: configuration)
             }
-            let recognizer = try await loadSenseVoice(configuration: configuration, waitForPreparation: true)
-            return try recognizer.transcribe(samples: decoded.samples, sampleRate: decoded.sampleRate)
-        case .qwen3MLX:
-            return try await transcribeWithQwen(audioURL: audioURL, configuration: configuration)
-        case .whisperMLX:
-            return try await transcribeWithWhisperKit(audioURL: audioURL, configuration: configuration)
         }
     }
 
-    /// Transcribe in-memory 16 kHz mono Float samples with SenseVoiceSmall or Qwen3-ASR (no temp WAV).
+    /// Transcribe in-memory 16 kHz mono Float samples with SenseVoiceSmall, Qwen3-ASR, or WhisperKit (no temp WAV).
     /// `priorContext` is previous transcript in the same session (helps continuity across VAD cuts).
     func transcribe(
         samples: [Float],
         configuration: TranscriptionConfiguration,
-        priorContext: String? = nil
+        priorContext: String? = nil,
+        isLivePartial: Bool = false
     ) async throws -> NativeASRSampleResult {
-        if configuration.integratedEngine == .senseVoiceOnnx {
-            let recognizer = try await loadSenseVoice(configuration: configuration, waitForPreparation: true)
-            let text = try recognizer.transcribe(samples: samples, sampleRate: 16_000)
+        try await withExclusiveInference {
+            if configuration.integratedEngine == .senseVoiceOnnx {
+                let recognizer = try await loadSenseVoice(configuration: configuration, waitForPreparation: true)
+                let text = try recognizer.transcribe(samples: samples, sampleRate: 16_000)
+                return NativeASRSampleResult(
+                    text: text,
+                    language: SenseVoiceModelManifest.normalizedLanguage(configuration.language),
+                    audioDuration: Double(samples.count) / 16_000.0
+                )
+            }
+            if configuration.integratedEngine == .whisperMLX {
+                let text = try await transcribeWithWhisperKit(
+                    audioArray: samples,
+                    configuration: configuration,
+                    isLivePartial: isLivePartial
+                )
+                return NativeASRSampleResult(
+                    text: text,
+                    language: Self.whisperLanguage(configuration.language),
+                    audioDuration: Double(samples.count) / 16_000.0
+                )
+            }
+            guard configuration.integratedEngine == .qwen3MLX else {
+                throw TranscriptionError.localRuntime("样本转写仅支持 SenseVoiceSmall、Qwen3-ASR 或 WhisperKit。")
+            }
+            let stt = try await loadQwen(configuration: configuration)
+            let prompt = recognitionPrompt(configuration)
+            let prior = priorContext?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let context: String?
+            if prompt.isEmpty, prior.isEmpty {
+                context = nil
+            } else if prior.isEmpty {
+                context = prompt
+            } else if prompt.isEmpty {
+                // Keep last ~500 chars so the decoder sees recent dialogue, not unbounded history.
+                context = String(prior.suffix(500))
+            } else {
+                context = prompt + "\n" + String(prior.suffix(500))
+            }
+            let result = try await stt.transcribe(
+                audio: samples,
+                language: qwenLanguage(configuration.language),
+                context: context
+            )
+            let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { throw TranscriptionError.emptyText }
             return NativeASRSampleResult(
                 text: text,
-                language: SenseVoiceModelManifest.normalizedLanguage(configuration.language),
-                audioDuration: Double(samples.count) / 16_000.0
+                language: result.language,
+                audioDuration: result.audioDuration
             )
         }
-        guard configuration.integratedEngine == .qwen3MLX else {
-            throw TranscriptionError.localRuntime("样本转写仅支持 SenseVoiceSmall 或 Qwen3-ASR。")
-        }
-        let stt = try await loadQwen(configuration: configuration)
-        let prompt = recognitionPrompt(configuration)
-        let prior = priorContext?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let context: String?
-        if prompt.isEmpty, prior.isEmpty {
-            context = nil
-        } else if prior.isEmpty {
-            context = prompt
-        } else if prompt.isEmpty {
-            // Keep last ~500 chars so the decoder sees recent dialogue, not unbounded history.
-            context = String(prior.suffix(500))
-        } else {
-            context = prompt + "\n" + String(prior.suffix(500))
-        }
-        let result = try await stt.transcribe(
-            audio: samples,
-            language: qwenLanguage(configuration.language),
-            context: context
-        )
-        let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { throw TranscriptionError.emptyText }
-        return NativeASRSampleResult(
-            text: text,
-            language: result.language,
-            audioDuration: result.audioDuration
-        )
     }
 
     @discardableResult
@@ -234,6 +298,7 @@ actor NativeASRClient {
             // Different model requested — stop the stale download before starting.
             existing.cancel()
             _ = try? await existing.value
+            try Task.checkCancellation()
         }
 
         let report: (@Sendable (String, Double?) -> Void) = { message, fraction in
@@ -436,7 +501,9 @@ actor NativeASRClient {
                 }
                 textProgress?("WhisperKit \(modelName) 下载完成，正在加载…")
             }
+            unloadInactiveModels(keeping: .whisperMLX)
             let kit = try await WhisperKit(WhisperKitConfig(modelFolder: folder.path, load: true, download: false))
+            try Task.checkCancellation()
             whisperKit = kit
             whisperModel = modelName
 
@@ -483,22 +550,71 @@ actor NativeASRClient {
     }
 
     private func transcribeWithWhisperKit(
-        audioURL: URL,
-        configuration: TranscriptionConfiguration
+        audioArray: [Float],
+        configuration: TranscriptionConfiguration,
+        isLivePartial: Bool
     ) async throws -> String {
+        let modelName = effectiveModel(configuration)
         let isStreamingModel = isStreamingModelRequest(configuration)
         let kit = isStreamingModel
             ? try await loadStreamingWhisperKit(configuration: configuration)
             : try await loadWhisperKit(configuration: configuration)
-        var options = whisperDecodingOptions(configuration)
+        var options = whisperDecodingOptions(configuration, isLivePartial: isLivePartial)
+        let promptText = Self.filteredWhisperPrompt(
+            recognitionPrompt(configuration),
+            language: configuration.language,
+            modelName: modelName,
+            isLivePartial: isLivePartial
+        )
+        let hasPrompt = !promptText.isEmpty
+        if hasPrompt, let tokenizer = kit.tokenizer {
+            options.promptTokens = tokenizer.encode(text: promptText)
+        }
 
-        // Encode recognition hints into prompt tokens for word biasing.
-        let promptText = recognitionPrompt(configuration)
+        let results = try await kit.transcribe(
+            audioArray: audioArray,
+            decodeOptions: options
+        )
+        var text = results
+            .map(\.text)
+            .joined(separator: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: ", ")
+
+        if text.isEmpty && hasPrompt {
+            var fallback = options
+            fallback.promptTokens = nil
+            let retryResults = try await kit.transcribe(
+                audioArray: audioArray,
+                decodeOptions: fallback
+            )
+            text = retryResults
+                .map(\.text)
+                .joined(separator: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        guard !text.isEmpty else { throw TranscriptionError.emptyText }
+        return text
+    }
+
+    private func transcribeWithWhisperKit(
+        audioURL: URL,
+        configuration: TranscriptionConfiguration
+    ) async throws -> String {
+        let modelName = effectiveModel(configuration)
+        let isStreamingModel = isStreamingModelRequest(configuration)
+        let kit = isStreamingModel
+            ? try await loadStreamingWhisperKit(configuration: configuration)
+            : try await loadWhisperKit(configuration: configuration)
+        var options = whisperDecodingOptions(configuration, isLivePartial: false)
+
+        // Encode filtered recognition hints into prompt tokens without cross-script bias.
+        let promptText = Self.filteredWhisperPrompt(
+            recognitionPrompt(configuration),
+            language: configuration.language,
+            modelName: modelName,
+            isLivePartial: false
+        )
         let hasPrompt = !promptText.isEmpty
         if hasPrompt, let tokenizer = kit.tokenizer {
             options.promptTokens = tokenizer.encode(text: promptText)
@@ -554,7 +670,9 @@ actor NativeASRClient {
                 download: true
             )
         }
+        unloadInactiveModels(keeping: .whisperMLX)
         let kit = try await WhisperKit(config)
+        try Task.checkCancellation()
         streamingWhisperKit = kit
         streamingWhisperModel = modelName
         return kit
@@ -594,7 +712,9 @@ actor NativeASRClient {
                 "尚未下载 SenseVoiceSmall int8 模型：\(directory.path)。请点击「准备模型」自动下载。"
             )
         }
+        unloadInactiveModels(keeping: .senseVoiceOnnx)
         let recognizer = try SenseVoiceRecognizer(modelDirectory: directory, language: language)
+        try Task.checkCancellation()
         senseVoiceRecognizer = recognizer
         senseVoiceCacheKey = cacheKey
         return recognizer
@@ -617,11 +737,15 @@ actor NativeASRClient {
         if let qwenModel, qwenModelPath == path {
             return qwenModel
         }
+        unloadInactiveModels(keeping: .qwen3MLX)
         do {
             let model = try await Qwen3ASRSTT.loadWithWarmup(from: directory)
+            try Task.checkCancellation()
             qwenModel = model
             qwenModelPath = path
             return model
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw TranscriptionError.localRuntime(
                 "Qwen3-ASR 模型加载失败：\(error.localizedDescription)。当前目录：\(path)。请确认目录来自 \(configuration.qwenModelRepo)，或点击「准备模型」重新下载。"
@@ -659,11 +783,15 @@ actor NativeASRClient {
                 download: true
             )
         }
+        unloadInactiveModels(keeping: .whisperMLX)
         do {
             let kit = try await WhisperKit(config)
+            try Task.checkCancellation()
             whisperKit = kit
             whisperModel = modelName
             return kit
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             let path = localFolder.path
             throw TranscriptionError.localRuntime(
@@ -843,7 +971,7 @@ actor NativeASRClient {
     }
 
     private func qwenLanguage(_ raw: String) -> String? {
-        switch normalizedLanguage(raw)?.lowercased() {
+        switch Self.normalizedLanguage(raw)?.lowercased() {
         case nil, "", "auto":
             return nil
         case "zh", "zh-cn", "zh-hans", "zh-hant", "zh-tw", "cn", "chinese", "中文", "粤语", "廣東話", "cantonese", "yue":
@@ -855,17 +983,59 @@ actor NativeASRClient {
         }
     }
 
-    private func whisperDecodingOptions(_ configuration: TranscriptionConfiguration) -> DecodingOptions {
-        DecodingOptions(
+    /// Filter Whisper prompt tokens to avoid cross-script bias (e.g. English terms like "Skills"
+    /// poisoning Chinese decoding) and hallucinations on tiny/base models or live partials.
+    nonisolated static func filteredWhisperPrompt(
+        _ rawPrompt: String,
+        language: String,
+        modelName: String,
+        isLivePartial: Bool
+    ) -> String {
+        if isLivePartial { return "" }
+        let lowerModel = modelName.lowercased()
+        if lowerModel.contains("tiny") || lowerModel.contains("base") {
+            return ""
+        }
+        let targetLang = whisperLanguage(language)
+        let isCJKTarget = targetLang == "zh" || targetLang == "yue"
+        let separators = CharacterSet(charactersIn: "\n,，")
+        let terms = rawPrompt
+            .components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { term in
+                guard !term.isEmpty else { return false }
+                if isCJKTarget {
+                    return term.unicodeScalars.contains { scalar in
+                        (0x4E00...0x9FFF).contains(scalar.value)
+                            || (0x3400...0x4DBF).contains(scalar.value)
+                    }
+                }
+                return true
+            }
+        guard !terms.isEmpty else { return "" }
+        let joined = terms.joined(separator: ", ")
+        return joined.count > 120 ? String(joined.prefix(120)) : joined
+    }
+
+    private func whisperDecodingOptions(
+        _ configuration: TranscriptionConfiguration,
+        isLivePartial: Bool = false
+    ) -> DecodingOptions {
+        let language = Self.whisperLanguage(configuration.language)
+        return DecodingOptions(
             task: .transcribe,
-            language: whisperLanguage(configuration.language),
-            detectLanguage: whisperLanguage(configuration.language) == nil,
+            language: language,
+            temperature: 0.0,
+            temperatureFallbackCount: isLivePartial ? 0 : 1,
+            usePrefillPrompt: true,
+            detectLanguage: language == nil,
             skipSpecialTokens: true,
-            withoutTimestamps: true
+            withoutTimestamps: true,
+            suppressBlank: true
         )
     }
 
-    private func whisperLanguage(_ raw: String) -> String? {
+    nonisolated static func whisperLanguage(_ raw: String) -> String? {
         switch normalizedLanguage(raw)?.lowercased() {
         case nil, "", "auto":
             return nil
@@ -880,7 +1050,7 @@ actor NativeASRClient {
         }
     }
 
-    private func normalizedLanguage(_ raw: String) -> String? {
+    nonisolated private static func normalizedLanguage(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }

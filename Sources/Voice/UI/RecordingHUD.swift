@@ -922,6 +922,33 @@ private struct RecordingHUDView: View {
                             removal: .opacity
                         )
                     )
+            } else if isActivePulse {
+                HStack(spacing: 6) {
+                    Text(appState.activeASRModelBadge)
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(appState.activeASRModelExceedsCeiling ? Color.orange.opacity(0.24) : Color.white.opacity(0.11))
+                        )
+                        .foregroundStyle(appState.activeASRModelExceedsCeiling ? Color.orange.opacity(0.95) : Color.white.opacity(0.75))
+
+                    if phase == .recording, !appState.activeInputDeviceName.isEmpty {
+                        HStack(spacing: 4) {
+                            Image(systemName: "mic.fill")
+                                .font(.system(size: 10, weight: .medium))
+                            Text(appState.activeInputDeviceName)
+                                .font(.system(size: 11, weight: .medium, design: .rounded))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .foregroundStyle(Color.white.opacity(0.55))
+                        .frame(maxWidth: 130, alignment: .trailing)
+                    }
+                }
             }
         }
         .animation(reduceMotion ? nil : .spring(duration: 0.25, bounce: 0.28), value: appState.transcriptCopied)

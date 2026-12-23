@@ -47,7 +47,7 @@ enum AudioBandEstimator {
 
     private static func normalizeDB(_ rms: Float) -> Float {
         let decibels = 20 * log10(max(rms, 0.000_01))
-        return max(0, min(1, (decibels + 45) / 37))
+        return max(0, min(1, (decibels + 52) / 44))
     }
 
     static func follow(current: AudioBands, target: AudioBands, attack: Float = 0.55, release: Float = 0.22) -> AudioBands {

@@ -34,6 +34,12 @@ final class SpeechPipelineCoordinator: ObservableObject, @unchecked Sendable {
     private var sessionGeneration = 0
     /// Slow AGC so quiet mics still reach VAD/ASR (mirrors AudioRecorder export gain).
     private var agcGain: Float = 1
+    /// Periodic capture telemetry state (owned by `processQueue`).
+    private var lastTelemetryAt: CFAbsoluteTime = 0
+    private var telemetryBuffers = 0
+    private var telemetryMaxRMS: Float = 0
+    private var telemetryPeak: Float = 0
+    private var telemetryMaxVAD: Float = 0
     /// Running transcript for ASR context across VAD cuts.
     private var accumulatedTranscript = ""
     /// Full session PCM (16 kHz) for a coherent re-ASR on stop. Capped ~3 minutes.
@@ -69,6 +75,8 @@ final class SpeechPipelineCoordinator: ObservableObject, @unchecked Sendable {
         stateLock.withLock { sessionSamples.snapshot() }
     }
 
+    var activeDeviceName: String { capture.activeDeviceName }
+
     var isListening: Bool {
         switch state {
         case .listening, .speechDetected, .speaking, .processing:
@@ -81,6 +89,7 @@ final class SpeechPipelineCoordinator: ObservableObject, @unchecked Sendable {
     @MainActor
     func start(
         deviceUID: String,
+        preferredDeviceName: String = "",
         configuration: TranscriptionConfiguration
     ) async {
         guard !isRunningFlag else { return }
@@ -111,6 +120,13 @@ final class SpeechPipelineCoordinator: ObservableObject, @unchecked Sendable {
             lastCompletedText = ""
             livePartialText = ""
             stateLock.withLock { sessionSamples.reset() }
+            processQueue.sync {
+                lastTelemetryAt = 0
+                telemetryBuffers = 0
+                telemetryMaxRMS = 0
+                telemetryPeak = 0
+                telemetryMaxVAD = 0
+            }
 
             // Levels/bands are derived from gain-normalized samples inside handleSamples
             // so the HUD matches what VAD actually hears.
@@ -127,7 +143,11 @@ final class SpeechPipelineCoordinator: ObservableObject, @unchecked Sendable {
             // engine also renders an output chain. Our capture taps the input node directly with
             // no output graph, so VPIO would start "successfully" yet deliver silence (flat level,
             // no segments). Use the plain input tap (same proven path as push-to-talk) here.
-            try await capture.start(deviceUID: deviceUID, enableVoiceProcessing: false)
+            try await capture.start(
+                deviceUID: deviceUID,
+                preferredDeviceName: preferredDeviceName,
+                enableVoiceProcessing: false
+            )
             guard generation == sessionGeneration else {
                 capture.stop()
                 return
@@ -168,13 +188,23 @@ final class SpeechPipelineCoordinator: ObservableObject, @unchecked Sendable {
         )
     }
 
+    /// Noise-gated AGC so silence/Bluetooth HFP hiss is never amplified into VAD/ASR.
+    static func nextAGCGain(current: Float, rms: Float) -> Float {
+        let noiseGateRMS: Float = 0.000_8
+        let targetRMS: Float = 0.12
+        let maxGain: Float = 10.0
+        if rms >= noiseGateRMS {
+            let instantGain = max(1, min(maxGain, targetRMS / max(rms, 0.000_05)))
+            return current * 0.88 + instantGain * 0.12
+        }
+        return max(1, current * 0.92 + 1.0 * 0.08)
+    }
+
     private func handleSamples(_ samples: [Float], rms: Float) {
         guard isRunningFlag else { return }
 
-        // Bring quiet microphones toward ~-20 dBFS (same idea as push-to-talk WAV export).
-        let targetRMS: Float = 0.1
-        let instantGain = max(1, min(12, targetRMS / max(rms, 0.000_05)))
-        agcGain = agcGain * 0.9 + instantGain * 0.1
+        // Bring quiet speech toward ~-18 dBFS without pumping room/Bluetooth hiss.
+        agcGain = Self.nextAGCGain(current: agcGain, rms: rms)
         // Never amplify past the headroom this block leaves. The smoothed gain is driven
         // by RMS, so a block whose peak is far above its average — a plosive, a chair
         // scrape — was multiplied straight into the clamp below, and VAD then had to
@@ -189,7 +219,7 @@ final class SpeechPipelineCoordinator: ObservableObject, @unchecked Sendable {
         }
         let gainedRMS = min(1, rms * appliedGain)
         let decibels = 20 * log10(max(gainedRMS, 0.000_01))
-        let normalizedLevel = max(0, min(1, (decibels + 45) / 37))
+        let normalizedLevel = max(0, min(1, (decibels + 52) / 44))
         let bands = AudioBandEstimator.estimate(samples: gained)
 
         SpeechPipelineLog.capture.debug(
@@ -210,6 +240,22 @@ final class SpeechPipelineCoordinator: ObservableObject, @unchecked Sendable {
                 self.lastSpeechProbability = vadResult.speechProbability
                 self.mapVADEventToState(vadResult.event)
             }
+        }
+
+        telemetryBuffers += 1
+        telemetryMaxRMS = max(telemetryMaxRMS, rms)
+        telemetryPeak = max(telemetryPeak, peak)
+        telemetryMaxVAD = max(telemetryMaxVAD, latestProbability)
+        let now = CFAbsoluteTimeGetCurrent()
+        if lastTelemetryAt == 0 || (now - lastTelemetryAt) >= 2.0 {
+            SpeechPipelineLog.capture.info(
+                "capture pulse device=\(self.capture.activeDeviceName, privacy: .public) bufs=\(self.telemetryBuffers) maxRMS=\(self.telemetryMaxRMS, format: .fixed(precision: 4)) peak=\(self.telemetryPeak, format: .fixed(precision: 4)) gain=\(self.agcGain, format: .fixed(precision: 2)) level=\(normalizedLevel, format: .fixed(precision: 2)) maxVAD=\(self.telemetryMaxVAD, format: .fixed(precision: 2))"
+            )
+            lastTelemetryAt = now
+            telemetryBuffers = 0
+            telemetryMaxRMS = 0
+            telemetryPeak = 0
+            telemetryMaxVAD = 0
         }
 
         if let segment = segmenter.push(samples: gained, speechProbability: latestProbability) {
@@ -280,25 +326,44 @@ final class SpeechPipelineCoordinator: ObservableObject, @unchecked Sendable {
     private func startLivePartialLoop(generation: Int) {
         partialTask?.cancel()
         guard let config = configuration else { return }
-        let minIntervalMs: UInt64
+        let baseMinIntervalMs: UInt64
         let minGrowthSamples: Int
         let maxWindowSamples: Int
         switch config.integratedEngine {
         case .senseVoiceOnnx:
-            minIntervalMs = 220
+            baseMinIntervalMs = 220
             minGrowthSamples = 2_400
             maxWindowSamples = 16_000 * 10
         case .qwen3MLX:
-            minIntervalMs = 450
+            baseMinIntervalMs = 450
             minGrowthSamples = 4_800
             maxWindowSamples = 16_000 * 10
         case .whisperMLX:
-            minIntervalMs = 400
+            baseMinIntervalMs = 450
             minGrowthSamples = 4_000
             maxWindowSamples = 16_000 * 12
         }
 
         partialTask = Task { [weak self] in
+            var partialConfig = config
+            var minIntervalMs = baseMinIntervalMs
+            if config.integratedEngine == .whisperMLX {
+                let modelName = AppSettings.normalizeWhisperKitModel(config.whisperKitModel).lowercased()
+                let isFast = modelName.contains("tiny")
+                    || modelName.contains("base")
+                    || modelName.contains("small")
+                    || modelName.contains("turbo")
+                if isFast {
+                    partialConfig = config
+                    minIntervalMs = 600
+                } else if await NativeASRClient.shared.hasLocalWhisperKitModel(StreamingTranscriptionSession.streamingModel) {
+                    partialConfig = StreamingTranscriptionSession.streamingConfiguration(from: config)
+                    minIntervalMs = 700
+                } else {
+                    partialConfig = config
+                    minIntervalMs = 1_200
+                }
+            }
             var lastUtteranceStart: Int?
             var lastEndIndex = 0
             while !Task.isCancelled {
@@ -324,8 +389,9 @@ final class SpeechPipelineCoordinator: ObservableObject, @unchecked Sendable {
                 do {
                     let result = try await self.asr.transcribe(
                         samples: snapshot.samples,
-                        configuration: config,
-                        priorContext: nil
+                        configuration: partialConfig,
+                        priorContext: nil,
+                        isLivePartial: true
                     )
                     guard !Task.isCancelled else { return }
                     lastUtteranceStart = snapshot.utteranceStartIndex
