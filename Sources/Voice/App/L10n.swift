@@ -51,6 +51,12 @@ enum L10n {
         case updateRestarting
         case updateCheckFailed
         case updateRejected
+        case updateIncomplete
+        case updateChecksum
+        case updateInstalledSignature
+        case updateMissingTeam
+        case updateTeamMismatch
+        case updateSignature
         case updateRecovery
         case updateLocation
         case updateDownloadFailed
@@ -187,6 +193,8 @@ enum L10n {
         case personalLearningCaption
         case bilingualIDEAssociations
         case bilingualIDEAssociationsCaption
+        case spaceCommitAssociations
+        case spaceCommitAssociationsCaption
         case clearPersonal
         case clearedPersonal
         case importProjectVocabulary
@@ -518,7 +526,13 @@ enum L10n {
         .updateDownloading: "正在下载并验证更新…",
         .updateRestarting: "正在安装并重启灵翰…",
         .updateCheckFailed: "无法检查更新，请稍后重试。",
-        .updateRejected: "安装包不完整或签名不匹配，已停止更新。",
+        .updateRejected: "安装包格式或版本不符合要求。请查看发布页。",
+        .updateIncomplete: "下载大小与发布记录不符，请重新下载。",
+        .updateChecksum: "文件校验失败，已停止安装。请重新下载。",
+        .updateInstalledSignature: "无法验证当前灵翰的开发者签名。请从发布页重新安装带签名的版本。",
+        .updateMissingTeam: "更新包缺少开发者团队签名。已保留当前版本，请等待签名版。",
+        .updateTeamMismatch: "更新包与当前版本的签名团队不同，已停止更新。请核对发布来源。",
+        .updateSignature: "更新包的签名验证失败，已停止安装。请查看发布页。",
         .updateRecovery: "未能完整恢复旧版。请从发布页重新安装。",
         .updateLocation: "无法替换或启动应用。请从发布页手动安装。",
         .updateDownloadFailed: "下载失败，请检查网络后重试。",
@@ -647,6 +661,8 @@ enum L10n {
         .personalLearningCaption: "在本机记住选词和听写中的常用中文词组，用于拼音联想和本地语音识别。清除时保留 Rime 词库和手动词表。",
         .bilingualIDEAssociations: "开发工具中英混输联想",
         .bilingualIDEAssociationsCaption: "在 Cursor、VS Code、Xcode 和终端等开发应用中，中文动词上屏后自动联想常用英文技术词（如「优化 → latency」）。",
+        .spaceCommitAssociations: "空格键直接上屏并连续联想",
+        .spaceCommitAssociationsCaption: "开启后默认高亮第 1 个联想词，按空格即可连续上屏；Shift+空格输入普通空格，未按 Tab/方向键时回车仍正常换行或发送。",
         .clearPersonal: "清除共同学习记录",
         .clearedPersonal: "已清除共同学习记录。",
         .importProjectVocabulary: "导入当前仓库词汇",
@@ -925,7 +941,13 @@ enum L10n {
         .updateDownloading: "Downloading and verifying…",
         .updateRestarting: "Installing and restarting Linghan…",
         .updateCheckFailed: "Could not check for updates. Try again later.",
-        .updateRejected: "Package or signature verification failed. Update stopped.",
+        .updateRejected: "Unexpected update format or version. Check the release page.",
+        .updateIncomplete: "The download size differs from the release. Download again.",
+        .updateChecksum: "Checksum mismatch. Installation stopped. Download again.",
+        .updateInstalledSignature: "Cannot verify this copy of Linghan. Reinstall a signed build from the release page.",
+        .updateMissingTeam: "The update lacks a developer team signature. Your version is unchanged. Wait for a signed build.",
+        .updateTeamMismatch: "The update was signed by a different team. Update stopped. Check the source.",
+        .updateSignature: "Update signature verification failed. Installation stopped. Check the release page.",
         .updateRecovery: "Rollback incomplete. Reinstall from the release page.",
         .updateLocation: "Could not replace or launch the app. Install manually from the release page.",
         .updateDownloadFailed: "Download failed. Check your connection and retry.",
@@ -1054,6 +1076,8 @@ enum L10n {
         .personalLearningCaption: "Remember Chinese terms on this Mac for Pinyin suggestions and on-device speech recognition. Clearing these preferences keeps Rime and manual dictionaries.",
         .bilingualIDEAssociations: "Bilingual associations in dev tools",
         .bilingualIDEAssociationsCaption: "In IDE and terminal apps (Cursor, VS Code, Xcode, Terminal), suggest common English tech terms after Chinese verbs (e.g. 优化 → latency).",
+        .spaceCommitAssociations: "Press Space to chain associations",
+        .spaceCommitAssociationsCaption: "Highlight the first association by default so Space commits and chains to the next word. Shift+Space inserts a space; Return sends or inserts a newline unless you navigated with Tab or arrows.",
         .clearPersonal: "Clear shared learning history",
         .clearedPersonal: "Shared learning history cleared.",
         .importProjectVocabulary: "Import project vocabulary",
@@ -1331,7 +1355,13 @@ enum L10n {
         .updateDownloading: "ダウンロードして検証中…",
         .updateRestarting: "インストールして再起動中…",
         .updateCheckFailed: "確認できませんでした。後でもう一度お試しください。",
-        .updateRejected: "パッケージまたは署名を検証できず、更新を中止しました。",
+        .updateRejected: "更新ファイルの形式またはバージョンが不正です。配布ページをご確認ください。",
+        .updateIncomplete: "ダウンロードサイズが公開値と異なります。再ダウンロードしてください。",
+        .updateChecksum: "チェックサムが一致しないためインストールを中止しました。再ダウンロードしてください。",
+        .updateInstalledSignature: "現在の Linghan の署名を確認できません。配布ページから署名済みの版を再インストールしてください。",
+        .updateMissingTeam: "更新版に開発チームの署名がありません。現行版のまま署名済みの配布をお待ちください。",
+        .updateTeamMismatch: "署名した開発チームが異なるため更新を中止しました。配布元をご確認ください。",
+        .updateSignature: "更新版の署名を検証できず、インストールを中止しました。配布ページをご確認ください。",
         .updateRecovery: "復元が完了しませんでした。配布ページから再インストールしてください。",
         .updateLocation: "アプリを入れ替えまたは起動できません。手動でインストールしてください。",
         .updateDownloadFailed: "ダウンロードに失敗しました。接続を確認してください。",
@@ -1452,6 +1482,8 @@ enum L10n {
         .personalLearningCaption: "中国語の語句をこの Mac に保存し、拼音の候補と端末内の音声認識に使います。消去しても Rime 辞書と手動の辞書は残ります。",
         .bilingualIDEAssociations: "開発ツールで中英混在の連想",
         .bilingualIDEAssociationsCaption: "Cursor、VS Code、Xcode、ターミナルなどの開発アプリで、中国語の動詞の後に英語の技術語を候補表示します。",
+        .spaceCommitAssociations: "スペースキーで連続連想確定",
+        .spaceCommitAssociationsCaption: "オンにすると最初の連想候補を自動選択し、スペースで連続確定できます。Shift+スペースで空白を入力し、Tab/矢印キー未使用時の Return は改行・送信のままです。",
         .clearPersonal: "共通の学習履歴を消去",
         .clearedPersonal: "共通の学習履歴を消去しました。",
         .importProjectVocabulary: "プロジェクト語彙を取り込む",

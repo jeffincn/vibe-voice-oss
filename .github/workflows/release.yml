@@ -1,92 +1,66 @@
 name: Release
 
-# Push a tag like v0.9.0 to build, package, and publish a GitHub Release,
-# then open a pull request refreshing the Homebrew cask (Casks/vibe-voice-oss.rb).
+# Stage the signed assets in a draft targeting the exact commit, then push
+# its version tag. A hosted runner has no local signing key: never substitute
+# an ad-hoc build, which installed copies cannot authenticate.
 on:
   push:
     tags:
       - "v*"
 
-# Grant nothing by default; every job asks for exactly what it needs.
 permissions: {}
 
 jobs:
   build-release:
     runs-on: macos-15
     permissions:
-      contents: write # publish the GitHub Release
+      contents: write
     outputs:
       published: ${{ steps.publish.outputs.url }}
-      zip_sha256: ${{ steps.package.outputs.zip_sha256 }}
+      zip_sha256: ${{ steps.publish.outputs.zip_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Prepare Swift 6.2 and librime
-        run: |
-          for xcode in /Applications/Xcode_26.1.1.app /Applications/Xcode_26.1.app; do
-            if [[ -d "$xcode" ]]; then
-              sudo xcode-select -s "$xcode/Contents/Developer"
-              break
-            fi
-          done
-          swift --version
-          brew install librime
-
-      # Xcode 26+ ships the Metal compiler as a separate component; older
-      # Xcode bundles it, in which case this is a no-op.
-      - name: Install Metal Toolchain if needed
-        run: |
-          if ! xcrun -f metal >/dev/null 2>&1; then
-            sudo xcodebuild -downloadComponent MetalToolchain
-          fi
-
-      - name: Build app bundle
-        env:
-          VIBE_VOICE_SKIP_INSTALL: "1"
-        run: zsh scripts/build-app.sh
-
-      - name: Package zip
-        id: package
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          ZIP="Linghan-${TAG}.zip"
-          ditto --norsrc "dist/Linghan.app" "$RUNNER_TEMP/Linghan.app"
-          codesign --verify --deep --strict "$RUNNER_TEMP/Linghan.app"
-          ditto -c -k --norsrc --keepParent "$RUNNER_TEMP/Linghan.app" "dist/$ZIP"
-          cp dist/VibeVoiceInputMethod.pkg "dist/Linghan-InputMethod-${TAG}.pkg"
-          cp dist/Linghan.pkg "dist/Linghan-${TAG}.pkg"
-          SHA=$(shasum -a 256 "dist/$ZIP" | cut -d' ' -f1)
-          echo "$SHA  $ZIP" > "dist/$ZIP.sha256"
-          echo "zip_sha256=$SHA" >> "$GITHUB_OUTPUT"
-
-      # A release made from a signed, locally validated bundle may have
-      # created this tag. Never replace its assets with an ad-hoc CI build.
-      - name: Check for an existing release
-        id: existing
+      - name: Verify and publish signed draft
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          LINGHAN_RELEASE_TEAM_ID: ${{ vars.LINGHAN_RELEASE_TEAM_ID }}
         run: |
-          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
-          if grep -Fxq -- "$TAG" <<< "$releases"; then
-            echo "found=true" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          api="repos/$GITHUB_REPOSITORY/releases"
+          release=$(gh api --paginate "$api" | jq -cs --arg tag "$TAG" 'add | map(select(.tag_name == $tag)) | first')
+          if [[ "$release" == null ]]; then
+            echo "::error::No signed draft for $TAG. See README.md."
+            exit 1
           fi
-
-      - name: Create GitHub Release
-        id: publish
-        if: steps.existing.outputs.found != 'true'
-        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
-        with:
-          files: |
-            dist/Linghan-*.zip
-            dist/Linghan-*.zip.sha256
-            dist/Linghan-InputMethod-*.pkg
-            dist/Linghan-v*.pkg
-          generate_release_notes: true
+          id=$(jq -r '.id' <<< "$release")
+          if jq -e '.draft' <<< "$release" >/dev/null; then
+            [[ "$(jq -r '.target_commitish' <<< "$release")" == "$(git rev-parse HEAD)" ]]
+          fi
+          assets="$RUNNER_TEMP/assets"
+          mkdir "$assets"
+          for file in "Linghan-$TAG.zip" "Linghan-$TAG.pkg" "Linghan-InputMethod-$TAG.pkg"; do
+            for name in "$file" "$file.sha256"; do
+              asset=$(jq -er --arg name "$name" '.assets[] | select(.name == $name and .state == "uploaded") | .id' <<< "$release")
+              gh api -H 'Accept: application/octet-stream' "$api/assets/$asset" > "$assets/$name"
+            done
+          done
+          zsh scripts/verify-release.sh "$TAG" "$assets"
+          sha=$(shasum -a 256 "$assets/Linghan-$TAG.zip" | cut -d' ' -f1)
+          # Abort if someone replaced the verified draft assets while we checked them.
+          latest=$(gh api "$api/$id")
+          manifest='[.tag_name, .target_commitish, .draft, (.assets | map([.id, .digest]) | sort)]'
+          [[ "$(jq -c "$manifest" <<< "$release")" == "$(jq -c "$manifest" <<< "$latest")" ]]
+          if jq -e '.draft' <<< "$release" >/dev/null; then
+            gh api -X PATCH "$api/$id" -F draft=false --silent
+          fi
+          echo "zip_sha256=$sha" >> "$GITHUB_OUTPUT"
+          echo "url=$(jq -r '.html_url' <<< "$release")" >> "$GITHUB_OUTPUT"
 
   update-cask:
     needs: build-release

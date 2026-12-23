@@ -62,6 +62,7 @@ private struct SettingsForm: View {
     @State private var projectVocabularyMessage: String?
     @State private var personalLearning = PersonalVocabulary.shared.enabled
     @State private var bilingualIDEAssociations = AssociationPreferences.isBilingualIDEEnabled()
+    @State private var spaceCommitAssociations = AssociationPreferences.isSpaceCommitEnabled()
     @State private var confirmClear = false
     @State private var clearMessage: String?
 
@@ -301,6 +302,12 @@ private struct SettingsForm: View {
                     AssociationPreferences.setBilingualIDEEnabled(enabled)
                 }
             caption(L10n.t(.bilingualIDEAssociationsCaption))
+            Toggle(L10n.t(.spaceCommitAssociations), isOn: $spaceCommitAssociations)
+                .toggleStyle(.switch)
+                .onChange(of: spaceCommitAssociations) { _, enabled in
+                    AssociationPreferences.setSpaceCommitEnabled(enabled)
+                }
+            caption(L10n.t(.spaceCommitAssociationsCaption))
             Button(L10n.t(.clearPersonal)) { confirmClear = true }
                 .buttonStyle(.bordered)
                 .alert(L10n.t(.clearPersonal), isPresented: $confirmClear) {

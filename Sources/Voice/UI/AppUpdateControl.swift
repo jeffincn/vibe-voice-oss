@@ -44,6 +44,8 @@ final class AppUpdater: ObservableObject {
                     } else {
                         state = .current
                     }
+                } catch UpdateFailure.invalidPackage {
+                    state = .failed(.updateRejected)
                 } catch {
                     state = .failed(.updateCheckFailed)
                 }
@@ -88,7 +90,19 @@ final class AppUpdater: ObservableObject {
         } catch {
             if paused { appState.resumeAfterUpdateFailure() }
             switch error {
-            case UpdateFailure.signature, UpdateFailure.invalidPackage:
+            case UpdateFailure.incomplete:
+                state = .failed(.updateIncomplete)
+            case UpdateFailure.checksum:
+                state = .failed(.updateChecksum)
+            case UpdateFailure.installedSignature:
+                state = .failed(.updateInstalledSignature)
+            case UpdateFailure.missingTeam:
+                state = .failed(.updateMissingTeam)
+            case UpdateFailure.teamMismatch:
+                state = .failed(.updateTeamMismatch)
+            case UpdateFailure.signature:
+                state = .failed(.updateSignature)
+            case UpdateFailure.invalidPackage:
                 state = .failed(.updateRejected)
             case UpdateFailure.recovery:
                 // Never delete the previous bundle if the reverse swap failed.

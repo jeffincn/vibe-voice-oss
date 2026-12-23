@@ -353,4 +353,16 @@ struct AssociationPredictorTests {
         #expect(hits.first?.confirmed == true)
         #expect(hits.first?.skipped == 0)
     }
+
+    @Test func spaceCommitPreferenceDefaultsOnAndToggles() throws {
+        let suite = "linghan.spacecommit.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        #expect(AssociationPreferences.isSpaceCommitEnabled(defaults: defaults) == true)
+        AssociationPreferences.setSpaceCommitEnabled(false, defaults: defaults)
+        #expect(AssociationPreferences.isSpaceCommitEnabled(defaults: defaults) == false)
+        AssociationPreferences.setSpaceCommitEnabled(true, defaults: defaults)
+        #expect(AssociationPreferences.isSpaceCommitEnabled(defaults: defaults) == true)
+    }
 }

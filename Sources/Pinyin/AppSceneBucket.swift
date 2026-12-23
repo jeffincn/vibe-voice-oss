@@ -111,6 +111,7 @@ public enum AppSceneBucket: String, Codable, Sendable, CaseIterable {
 /// `Linghan.app` (Settings UI) and `VibeVoiceInputMethod.app` (IMK server).
 public enum AssociationPreferences {
     public static let bilingualIDEDisabledKey = "association.bilingualIDE.disabled"
+    public static let spaceCommitDisabledKey = "association.spaceCommit.disabled"
 
     /// Default `true`: IDE/Terminal apps suggest English technical terms after
     /// Chinese verbs (e.g. `优化 → latency`, `跑 → benchmark`).
@@ -122,5 +123,18 @@ public enum AssociationPreferences {
     public static func setBilingualIDEEnabled(_ enabled: Bool, defaults: UserDefaults? = nil) {
         let store = defaults ?? UserDefaults(suiteName: CandidateRankerFactory.defaultsSuiteName)
         store?.set(!enabled, forKey: bilingualIDEDisabledKey)
+    }
+
+    /// Default `true`: highlight association item #1 immediately so pressing
+    /// Space commits it and chains into the next association. Shift+Space inserts
+    /// a literal space; Return still sends/newlines until Tab or arrows are used.
+    public static func isSpaceCommitEnabled(defaults: UserDefaults? = nil) -> Bool {
+        let store = defaults ?? UserDefaults(suiteName: CandidateRankerFactory.defaultsSuiteName)
+        return store?.bool(forKey: spaceCommitDisabledKey) != true
+    }
+
+    public static func setSpaceCommitEnabled(_ enabled: Bool, defaults: UserDefaults? = nil) {
+        let store = defaults ?? UserDefaults(suiteName: CandidateRankerFactory.defaultsSuiteName)
+        store?.set(!enabled, forKey: spaceCommitDisabledKey)
     }
 }

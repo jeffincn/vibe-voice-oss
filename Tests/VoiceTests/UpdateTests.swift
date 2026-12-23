@@ -27,7 +27,13 @@ final class UpdateTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: file) }
         try Data("damaged".utf8).write(to: file)
         let update = try XCTUnwrap(release(tag: "v1.0.0").update(from: "0.9.0"))
-        XCTAssertThrowsError(try update.verify(file))
+        XCTAssertThrowsError(try update.verify(file)) { error in
+            XCTAssertEqual(error as? UpdateFailure, .checksum)
+        }
+        try Data("short".utf8).write(to: file)
+        XCTAssertThrowsError(try update.verify(file)) { error in
+            XCTAssertEqual(error as? UpdateFailure, .incomplete)
+        }
     }
 
     @MainActor

@@ -2,18 +2,19 @@
 
 Linghan combines menu bar dictation and a macOS Pinyin input source. Dictate at the caret with on-device ASR or a configured endpoint. Type with Rime and local Core ML candidate ranking. The open-source project is **Vibe Voice OSS**.
 
-[Download 0.9.1](https://github.com/jeffincn/vibe-voice-oss/releases/tag/v0.9.1) · [Changelog](CHANGELOG.md) · [1.0.0 开发计划](docs/roadmap-1.0.0.md) · [License](LICENSE)
+[Download 0.9.4](https://github.com/jeffincn/vibe-voice-oss/releases/tag/v0.9.4) · [Changelog](CHANGELOG.md) · [1.0.0 开发计划](docs/roadmap-1.0.0.md) · [License](LICENSE)
 
 ![Linghan application icon, menu bar input source and candidate panel](docs/linghan-090.png)
 
 ## Install
 
-Requires **Apple Silicon and macOS 15 or later**. The 0.9.1 apps use Apple Development signatures. The installer package itself is unsigned and the release is not notarized. macOS may block these downloads. The source build below is an alternative.
+Requires **Apple Silicon and macOS 15 or later**. The 0.9.4 apps use Apple Development signatures. The installer packages themselves are unsigned and the release is not notarized. macOS may block these downloads. The source build below is an alternative.
 
-Download the components you need from the [0.9.1 release](https://github.com/jeffincn/vibe-voice-oss/releases/tag/v0.9.1). Each has a corresponding SHA-256 file.
+Download the components you need from the [0.9.4 release](https://github.com/jeffincn/vibe-voice-oss/releases/tag/v0.9.4). Each has a corresponding SHA-256 file.
 
-- **Dictation:** Unzip `Linghan-v0.9.1.zip` and move `Linghan.app` to Applications. Quit old versions before opening Linghan. Allow Microphone to record and Accessibility to insert text automatically. Choose **Prepare Model** in Settings for local WhisperKit or Qwen3-ASR, or configure your own ASR endpoint.
-- **Pinyin:** Install `Linghan-InputMethod-v0.9.1.pkg`. Reopen System Settings → Keyboard → Text Input → Edit. Use **+** → Chinese, Simplified → **Linghan** (灵翰) if it is not already listed. Switch to Linghan and type `nihao` then Space to enter 你好. Pinyin alone needs no microphone or Accessibility permission.
+- **Both:** Quit Linghan and run `Linghan-v0.9.4.pkg`. Use this installer once if you installed the ad-hoc signed 0.9.2 GitHub build, which cannot verify same-team updates.
+- **Dictation:** Unzip `Linghan-v0.9.4.zip` and move `Linghan.app` to Applications. Quit old versions before opening Linghan. Allow Microphone to record and Accessibility to insert text automatically. Choose **Prepare Model** in Settings for local WhisperKit or Qwen3-ASR, or configure your own ASR endpoint.
+- **Pinyin:** Install `Linghan-InputMethod-v0.9.4.pkg`. Reopen System Settings → Keyboard → Text Input → Edit. Use **+** → Chinese, Simplified → **Linghan** (灵翰) if it is not already listed. Switch to Linghan and type `nihao` then Space to enter 你好. Pinyin alone needs no microphone or Accessibility permission.
 
 If an upgrade leaves a stale name or a blank icon, switch to ABC and remove and re-add just the Linghan entry. If macOS has not discovered the new input source, save your work and log out and back in.
 
@@ -51,6 +52,12 @@ open "/Applications/Linghan.app"
 ```
 
 Developer builds install Linghan.app in dist/ and /Applications, with hidden compatibility links for the previous development paths. The bundle ID remains `app.vibevoice.oss.macos`. For a fresh Pinyin install use `dist/VibeVoiceInputMethod.pkg`. The script uses a configured identity, a project signing certificate or Apple Development when available. Ad-hoc signing can require granting Accessibility again after each build.
+
+### Publish a signed release
+
+The GitHub release workflow verifies locally signed assets because hosted runners do not have the developer's signing key. Set the repository Actions variable `LINGHAN_RELEASE_TEAM_ID` to the public Team ID in the signing certificate. Never upload or store the signing certificate's private key in GitHub Actions.
+
+Build and package the release on a Mac with that signing identity. Create a GitHub draft release targeting the exact pushed commit and upload these six files: `Linghan-vX.Y.Z.zip`, `Linghan-vX.Y.Z.zip.sha256`, `Linghan-vX.Y.Z.pkg`, `Linghan-vX.Y.Z.pkg.sha256`, `Linghan-InputMethod-vX.Y.Z.pkg`, and `Linghan-InputMethod-vX.Y.Z.pkg.sha256`. Then push the matching `vX.Y.Z` tag. GitHub verifies the checksums, bundle IDs, versions, and Apple signing team before publishing the release and opening a Homebrew cask update pull request.
 
 ## Learning across dictation and Pinyin
 

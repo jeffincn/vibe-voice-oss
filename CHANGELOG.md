@@ -1,5 +1,14 @@
 # Changelog
 
+## Linghan / 灵翰 0.9.4
+
+Dictation build 151 · Pinyin build 77 · macOS 15+ on Apple Silicon
+
+- Updates distinguish incomplete downloads, checksum failures, missing signing teams and mismatched signatures. Use the full installer once if your installed copy is ad-hoc signed.
+- The candidate bar draws the 灵 mark once over 480 ms. It stays still while typing or paging, follows light and dark appearances, and respects Reduce Motion. Click it for keyboard shortcuts.
+- Press Space to accept the first suggestion and continue a phrase. Tab and arrow keys preview alternatives inline. Return still sends or starts a new line until you navigate. Turn off Space selection in Settings.
+- Next-word suggestions use an expanded local Chinese corpus and a Core ML ranker that considers the current writing topic.
+
 ## Linghan / 灵翰 0.9.2
 
 Dictation build 142 · Pinyin build 68 · macOS 15+ on Apple Silicon

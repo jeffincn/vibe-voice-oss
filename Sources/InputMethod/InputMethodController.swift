@@ -74,6 +74,12 @@ final class InputMethodController: IMKInputController {
     private var composing = ""
     private var displayed: [RimeCandidate] = []
     private var showingAssociations = false
+    /// True once the user explicitly moved the association highlight with Tab/arrows.
+    private var associationNavigated = false
+    /// True once we placed an inline marked-text preview so Chromium/Electron locks
+    /// the host text caret while cycling candidates with arrow keys.
+    private var associationHasMarkedPreview = false
+    private var associationGeneration: UInt64 = 0
     /// Absolute index into `displayed`. -1 means passive (no row highlighted).
     private var highlight = 0
     /// First visible index; one screen shows at most `pageSize` rows (digits 1–9).
@@ -284,7 +290,7 @@ final class InputMethodController: IMKInputController {
             lastSessionPublishAt = Date()
         }
         if IsSecureEventInputEnabled() {
-            dismissAssociations()
+            dismissAssociations(client: sender)
             writingContext = nil
             sessionContext = ""
             previousChoice = ""
@@ -317,7 +323,7 @@ final class InputMethodController: IMKInputController {
         case .keyDown:
             // Let client apps handle Command shortcuts (Squirrel).
             if modifiers.contains(.command) {
-                dismissAssociations()
+                dismissAssociations(client: sender)
                 break
             }
             handled = handleKeyDown(event, modifiers: modifiers, client: sender)
@@ -395,7 +401,7 @@ final class InputMethodController: IMKInputController {
     private func rimeUpdateAfterFlagsChanged(rime: VibeVoiceRimeEngine, client sender: Any!) {
         if showingAssociations {
             if rime.isAsciiMode {
-                dismissAssociations()
+                dismissAssociations(client: sender)
             } else if !rime.snapshot().preedit.isEmpty {
                 refresh(client: sender)
             }
@@ -412,64 +418,73 @@ final class InputMethodController: IMKInputController {
     ) -> Bool {
         guard let rime else { return false }
 
-        // Post-commit association mode: keep Space, Return, arrows, punctuation
-        // and pinyin typing flowing smoothly unless the user explicitly engages
-        // with the association bar via Tab, digits 1–9 (unmodified), or click.
+        // Post-commit association mode: item #1 is highlighted by default when
+        // Space-commit is enabled so pressing Space commits and chains into the
+        // next association seamlessly. Arrow keys and Tab keep focus trapped in
+        // the candidate bar (with lazy inline marked-text preview so Chromium /
+        // Electron lock the host text caret). Esc dismisses; Shift+Space inserts
+        // a literal space; Return still sends/newlines before navigating.
         if showingAssociations, !displayed.isEmpty {
             let keyCode = Int(event.keyCode)
             let chars = event.charactersIgnoringModifiers ?? event.characters ?? ""
+            let hasModifier = !modifiers.intersection([.shift, .control, .option, .command]).isEmpty
             switch keyCode {
             case kVK_Escape:
-                dismissAssociations()
+                dismissAssociations(client: sender)
                 return true
             case kVK_Tab:
-                return cycleHighlightWithTab(event: event, modifiers: modifiers)
+                associationNavigated = true
+                let ok = cycleHighlightWithTab(event: event, modifiers: modifiers)
+                syncAssociationMarkedPreview(client: sender)
+                return ok
             case kVK_Space:
-                if highlight >= 0 {
+                if !hasModifier && highlight >= 0 {
                     return commitAssociation(at: highlight, client: sender)
                 }
                 previousChoice = ""
-                dismissAssociations()
+                dismissAssociations(client: sender)
             case kVK_Return, kVK_ANSI_KeypadEnter:
-                if highlight >= 0 {
+                if associationNavigated && highlight >= 0 {
                     return commitAssociation(at: highlight, client: sender)
                 }
                 previousChoice = ""
-                dismissAssociations()
+                dismissAssociations(client: sender)
                 return false
             case kVK_LeftArrow:
-                if highlight >= 0 {
-                    return moveHighlight(by: -1)
-                }
-                previousChoice = ""
-                dismissAssociations()
-                return false
+                associationNavigated = true
+                _ = moveHighlight(by: -1, wrap: true)
+                syncAssociationMarkedPreview(client: sender)
+                return true
             case kVK_RightArrow:
-                if highlight >= 0 {
-                    return moveHighlight(by: 1)
-                }
-                previousChoice = ""
-                dismissAssociations()
-                return false
+                associationNavigated = true
+                _ = moveHighlight(by: 1, wrap: true)
+                syncAssociationMarkedPreview(client: sender)
+                return true
             case kVK_UpArrow:
-                if highlight >= 0 {
-                    return changeCandidatePage(by: -1, client: sender)
+                associationNavigated = true
+                if pageStart > 0 {
+                    _ = changeCandidatePage(by: -1, client: sender)
+                } else {
+                    _ = moveHighlight(by: -1, wrap: true)
                 }
-                previousChoice = ""
-                dismissAssociations()
-                return false
+                syncAssociationMarkedPreview(client: sender)
+                return true
             case kVK_DownArrow:
-                if highlight >= 0 {
-                    return changeCandidatePage(by: 1, client: sender)
+                associationNavigated = true
+                if pageStart + pageSize < displayed.count {
+                    _ = changeCandidatePage(by: 1, client: sender)
+                } else {
+                    _ = moveHighlight(by: 1, wrap: true)
                 }
-                previousChoice = ""
-                dismissAssociations()
-                return false
+                syncAssociationMarkedPreview(client: sender)
+                return true
             default:
                 if chars == "\t" {
-                    return cycleHighlightWithTab(event: event, modifiers: modifiers)
+                    associationNavigated = true
+                    let ok = cycleHighlightWithTab(event: event, modifiers: modifiers)
+                    syncAssociationMarkedPreview(client: sender)
+                    return ok
                 }
-                let hasModifier = !modifiers.intersection([.shift, .control, .option, .command]).isEmpty
                 if !hasModifier,
                    let digit = digitSelectionIndex(from: chars)
                     ?? digitSelectionIndex(keyCode: keyCode) {
@@ -478,7 +493,13 @@ final class InputMethodController: IMKInputController {
                         return commitAssociation(at: absolute, client: sender)
                     }
                 }
-                dismissAssociations(recordSkip: true)
+                // Only record a skip when the user continues typing pinyin letters,
+                // not on Backspace or punctuation.
+                let isPinyinLetter = !hasModifier && chars.count == 1
+                    && chars.unicodeScalars.first.map {
+                        (65...90).contains($0.value) || (97...122).contains($0.value)
+                    } == true
+                dismissAssociations(recordSkip: isPinyinLetter, client: sender)
             }
         }
 
@@ -660,17 +681,59 @@ final class InputMethodController: IMKInputController {
         return moveHighlight(by: backward ? -1 : 1, wrap: true)
     }
 
-    /// AppKit clients (and some Electron paths) deliver Tab as `insertTab:` /
-    /// `insertBacktab:` instead of a keyDown NSEvent. Handle both.
+    /// AppKit clients (and some Electron paths) deliver Tab / arrow navigation
+    /// as editing selectors instead of keyDown NSEvents. Trap them while the
+    /// candidate bar is active so the host text caret never moves.
     override func didCommand(by aSelector: Selector!, client sender: Any!) -> Bool {
         guard !displayed.isEmpty, let aSelector else { return false }
         if aSelector == #selector(NSResponder.insertTab(_:)) {
-            return moveHighlight(by: 1, wrap: true)
+            if showingAssociations { associationNavigated = true }
+            let ok = moveHighlight(by: 1, wrap: true)
+            if showingAssociations { syncAssociationMarkedPreview(client: sender) }
+            return ok
         }
         if aSelector == #selector(NSResponder.insertBacktab(_:)) {
-            return moveHighlight(by: -1, wrap: true)
+            if showingAssociations { associationNavigated = true }
+            let ok = moveHighlight(by: -1, wrap: true)
+            if showingAssociations { syncAssociationMarkedPreview(client: sender) }
+            return ok
         }
-        return false
+        guard showingAssociations else { return false }
+        switch aSelector {
+        case #selector(NSResponder.moveLeft(_:)), #selector(NSResponder.moveBackward(_:)):
+            associationNavigated = true
+            _ = moveHighlight(by: -1, wrap: true)
+            syncAssociationMarkedPreview(client: sender)
+            return true
+        case #selector(NSResponder.moveRight(_:)), #selector(NSResponder.moveForward(_:)):
+            associationNavigated = true
+            _ = moveHighlight(by: 1, wrap: true)
+            syncAssociationMarkedPreview(client: sender)
+            return true
+        case #selector(NSResponder.moveUp(_:)):
+            associationNavigated = true
+            if pageStart > 0 {
+                _ = changeCandidatePage(by: -1, client: sender)
+            } else {
+                _ = moveHighlight(by: -1, wrap: true)
+            }
+            syncAssociationMarkedPreview(client: sender)
+            return true
+        case #selector(NSResponder.moveDown(_:)):
+            associationNavigated = true
+            if pageStart + pageSize < displayed.count {
+                _ = changeCandidatePage(by: 1, client: sender)
+            } else {
+                _ = moveHighlight(by: 1, wrap: true)
+            }
+            syncAssociationMarkedPreview(client: sender)
+            return true
+        case #selector(NSResponder.cancelOperation(_:)):
+            dismissAssociations(client: sender)
+            return true
+        default:
+            return false
+        }
     }
 
     private func moveHighlight(by delta: Int, wrap: Bool = false) -> Bool {
@@ -855,6 +918,7 @@ final class InputMethodController: IMKInputController {
         let selected = highlight >= 0 ? (highlight - pageStart) : -1
         let hasPrev = pageStart > 0 || (!showingAssociations && rimePageNumber > 0)
         let hasNext = pageStart + pageSize < displayed.count || (!showingAssociations && !rimeIsLastPage)
+        let barMode: CandidateBarMode = showingAssociations ? .association : .composing
         let anchor = Self.insertionRect(from: sender)
         // IMK callbacks and NSButton actions both run on the main thread,
         // but IMKInputController's ObjC overrides lack @MainActor annotations.
@@ -870,6 +934,7 @@ final class InputMethodController: IMKInputController {
                 anchor: anchor,
                 hasPreviousPage: hasPrev,
                 hasNextPage: hasNext,
+                mode: barMode,
                 onSelect: { [weak controller] index in
                     guard let self = controller else { return }
                     _ = self.commitCandidate(at: self.pageStart + index, client: self.client())
@@ -902,8 +967,37 @@ final class InputMethodController: IMKInputController {
         hideCandidates()
     }
 
-    private func dismissAssociations(recordSkip: Bool = false) {
-        guard showingAssociations else { return }
+    private func syncAssociationMarkedPreview(client sender: Any!) {
+        guard showingAssociations,
+              associationNavigated,
+              displayed.indices.contains(highlight),
+              let target = (sender as? IMKTextInput) ?? client() else { return }
+        let preview = displayed[highlight].text
+        target.setMarkedText(
+            preview,
+            selectionRange: NSRange(location: preview.utf16.count, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0)
+        )
+        associationHasMarkedPreview = true
+    }
+
+    private func clearAssociationMarkedPreview(client sender: Any?) {
+        guard associationHasMarkedPreview else { return }
+        associationHasMarkedPreview = false
+        let target = (sender as? IMKTextInput) ?? (client() as? IMKTextInput)
+        target?.setMarkedText(
+            "",
+            selectionRange: NSRange(location: 0, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0)
+        )
+    }
+
+    private func dismissAssociations(recordSkip: Bool = false, client sender: Any? = nil) {
+        guard showingAssociations else {
+            clearAssociationMarkedPreview(client: sender)
+            return
+        }
+        clearAssociationMarkedPreview(client: sender)
         if recordSkip,
            !forcingCommit,
            !IsSecureEventInputEnabled(),
@@ -918,6 +1012,8 @@ final class InputMethodController: IMKInputController {
             )
         }
         showingAssociations = false
+        associationNavigated = false
+        associationGeneration &+= 1
         lastAssociationTrigger = ""
         lastAssociationCandidates = []
         lastAssociationBundleID = nil
@@ -968,19 +1064,34 @@ final class InputMethodController: IMKInputController {
             asyncCandidates: asyncHits
         )
         guard !suggestions.isEmpty else {
-            dismissAssociations()
+            dismissAssociations(client: sender)
             return
         }
         showingAssociations = true
+        associationNavigated = false
+        associationGeneration &+= 1
+        let generation = associationGeneration
         lastAssociationTrigger = committed
         lastAssociationCandidates = suggestions.map(\.text)
         lastAssociationBundleID = bundleID
         displayed = suggestions
-        highlight = -1
+        highlight = AssociationPreferences.isSpaceCommitEnabled() ? 0 : -1
         pageStart = 0
         rimePageNumber = 0
         rimeIsLastPage = true
         showCandidates(client: sender)
+
+        // Chromium/Electron/web editors sometimes reflow the caret rect one
+        // frame after `insertText`. Re-anchor the visible bar smoothly.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
+            guard let self,
+                  self.showingAssociations,
+                  self.associationGeneration == generation else { return }
+            let freshAnchor = Self.insertionRect(from: self.client())
+            MainActor.assumeIsolated {
+                CandidateBarWindow.shared.reposition(anchor: freshAnchor)
+            }
+        }
     }
 
     private func commitAssociation(at index: Int, client sender: Any!) -> Bool {
@@ -992,7 +1103,7 @@ final class InputMethodController: IMKInputController {
         let shownSnapshot = lastAssociationCandidates
         let triggerSnapshot = lastAssociationTrigger
         let bundleSnapshot = lastAssociationBundleID
-        dismissAssociations()
+        dismissAssociations(client: sender)
         insertCommitted(candidate.text, client: sender)
         if !forcingCommit, !IsSecureEventInputEnabled(), vocabulary.enabled, sender is IMKTextInput {
             if !triggerSnapshot.isEmpty, !shownSnapshot.isEmpty {
@@ -1062,7 +1173,7 @@ final class InputMethodController: IMKInputController {
         )
         bridge.clearActiveSession(sessionID: voiceSessionID)
         MainActor.assumeIsolated { ModeSwitchHUD.shared.hide() }
-        dismissAssociations()
+        dismissAssociations(client: sender)
         hideCandidates()
         commitComposition(sender)
         lastVote = nil
@@ -1074,7 +1185,7 @@ final class InputMethodController: IMKInputController {
     /// Squirrel commits the raw input buffer on force-commit (focus loss, etc.).
     override func commitComposition(_ sender: Any!) {
         if showingAssociations {
-            dismissAssociations()
+            dismissAssociations(client: sender)
             return
         }
         forcingCommit = true

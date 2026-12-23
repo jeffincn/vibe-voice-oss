@@ -3,7 +3,8 @@ import CryptoKit
 import Security
 
 enum UpdateFailure: Error {
-    case release, download, invalidPackage, signature, location, busy, recovery
+    case release, download, incomplete, checksum, invalidPackage
+    case installedSignature, missingTeam, teamMismatch, signature, location, busy, recovery
 }
 
 struct LinghanRelease: Decodable, Sendable {
@@ -62,12 +63,15 @@ struct UpdateDownload: Sendable {
     let size: Int
 
     func verify(_ archive: URL) throws {
-        guard try archive.resourceValues(forKeys: [.fileSizeKey]).fileSize == size else {
-            throw UpdateFailure.invalidPackage
+        // A retry can replace the contents at the same URL. Read fresh metadata
+        // instead of a cached URLResourceValues size before mapping the file.
+        let attributes = try FileManager.default.attributesOfItem(atPath: archive.path)
+        guard (attributes[.size] as? NSNumber)?.intValue == size else {
+            throw UpdateFailure.incomplete
         }
         let bytes = try Data(contentsOf: archive, options: .mappedIfSafe)
         let computed = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-        guard computed == digest.lowercased() else { throw UpdateFailure.invalidPackage }
+        guard computed == digest.lowercased() else { throw UpdateFailure.checksum }
     }
 
     func stage(for app: URL) async throws -> StagedUpdate {
@@ -134,7 +138,9 @@ struct StagedUpdate: Sendable {
         return result
     }
 
-    static func validate(_ url: URL, identifier: String, team: String) throws {
+    private static func validate(_ url: URL, identifier: String, team: String) throws {
+        // Identify the reason for a rejection, but always require full Apple
+        // chain, identifier and nested-code validation before installing.
         let rule = "anchor apple generic and identifier \"\(identifier)\" and certificate leaf[subject.OU] = \"\(team)\""
         var requirement: SecRequirement?
         let flags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures | kSecCSCheckNestedCode)
@@ -153,18 +159,32 @@ struct StagedUpdate: Sendable {
         return value
     }
 
-    func verify(for installed: URL, version: String) throws {
+    private static func signingTeam(of bundle: URL) throws -> String {
         var details: CFDictionary?
-        guard SecCodeCopySigningInformation(try Self.code(installed), SecCSFlags(rawValue: kSecCSSigningInformation),
-                                            &details) == errSecSuccess,
-              let team = (details as? [String: Any])?[kSecCodeInfoTeamIdentifier as String] as? String,
-              team.count == 10, team.allSatisfy({ $0.isASCII && ($0.isUppercase || $0.isNumber) }) else {
+        guard SecCodeCopySigningInformation(try code(bundle), SecCSFlags(rawValue: kSecCSSigningInformation),
+                                            &details) == errSecSuccess else {
             throw UpdateFailure.signature
         }
-        try Self.validate(installed, identifier: Self.appID, team: team)
-        try Self.validate(app, identifier: Self.appID, team: team)
+        guard let team = (details as? [String: Any])?[kSecCodeInfoTeamIdentifier as String] as? String,
+              team.count == 10, team.allSatisfy({ $0.isASCII && ($0.isUppercase || $0.isNumber) }) else {
+            throw UpdateFailure.missingTeam
+        }
+        return team
+    }
+
+    func verify(for installed: URL, version: String) throws {
+        let team: String
+        do {
+            team = try Self.signingTeam(of: installed)
+            try Self.validate(installed, identifier: Self.appID, team: team)
+        } catch {
+            throw UpdateFailure.installedSignature
+        }
         let ime = app.appendingPathComponent(Self.imePath)
-        try Self.validate(ime, identifier: Self.imeID, team: team)
+        for (bundle, identifier) in [(app, Self.appID), (ime, Self.imeID)] {
+            guard try Self.signingTeam(of: bundle) == team else { throw UpdateFailure.teamMismatch }
+            try Self.validate(bundle, identifier: identifier, team: team)
+        }
         guard try Self.info(app, "CFBundleShortVersionString") == version,
               try Self.info(ime, "CFBundleShortVersionString") == version,
               try Self.info(app, "CFBundleIdentifier") == Self.appID,
