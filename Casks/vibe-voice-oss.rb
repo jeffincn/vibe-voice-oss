@@ -1,6 +1,6 @@
 cask "vibe-voice-oss" do
-  version "0.9.0"
-  sha256 "9ce8fb692f525713a7c016f9e77ae63b485ea6b80d8cfb39070b3c62dd012d0c"
+  version "0.9.1"
+  sha256 "72dd8e265dbb30ef592efbea2777b7ba380d867e21ff322cef64d8e302eef5a8"
 
   url "https://github.com/jeffincn/vibe-voice-oss/releases/download/v#{version}/Linghan-v#{version}.zip"
   name "Linghan"
@@ -8,8 +8,8 @@ cask "vibe-voice-oss" do
   desc "Menu bar dictation with on-device speech recognition"
   homepage "https://github.com/jeffincn/vibe-voice-oss"
 
-  depends_on macos: :sequoia
   depends_on arch: :arm64
+  depends_on macos: :sequoia
 
   app "Linghan.app"
 
