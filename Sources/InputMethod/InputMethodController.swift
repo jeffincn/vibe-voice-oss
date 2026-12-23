@@ -56,17 +56,21 @@ final class InputMethodController: IMKInputController {
     private lazy var privateRanker = CandidateRankerFactory.make(persistLearning: false)
     private let vocabulary = PersonalVocabulary.shared
     private var previousChoice = ""
+    private var previousChoiceAt: Date = .distantPast
     private var lastVote: (row: RimeCandidate, context: PredictionContext, previous: String)?
     private var forcingCommit = false
     private var bridgeTimer: Timer?
     private let voiceSessionID = UUID()
     private var deliveredRequestID: UUID?
     private var inFlightDeliveryRequestID: UUID?
+    private var deliveryGeneration: UInt64 = 0
+    private var clientReportsDocumentState = false
     private var lastSessionPublishAt = Date.distantPast
     private static let bridgeLog = Logger(subsystem: "app.vibevoice.oss.inputmethod.pinyin", category: "bridge")
     private var composing = ""
     private var displayed: [RimeCandidate] = []
-    /// Absolute index into `displayed`.
+    private var showingAssociations = false
+    /// Absolute index into `displayed`. -1 means passive (no row highlighted).
     private var highlight = 0
     /// First visible index; one screen shows at most `pageSize` rows (digits 1–9).
     private var pageStart = 0
@@ -90,6 +94,7 @@ final class InputMethodController: IMKInputController {
         super.init(server: server, delegate: delegate, client: inputClient)
         PinyinLexicon.shared.ensureLoaded()
         ExternalLexicon.shared.ensureLoaded()
+        AssociationPredictor.shared.ensureLoaded()
     }
 
     deinit {
@@ -122,50 +127,138 @@ final class InputMethodController: IMKInputController {
               !IsSecureEventInputEnabled(),
               let target = client() else { return }
 
-        inFlightDeliveryRequestID = state.requestID
-        let bundleID = target.bundleIdentifier() ?? "<nil>"
+        let bundleID = target.bundleIdentifier()
+        let bundleLabel = bundleID ?? "<nil>"
+        dismissAssociations()
         let before = Self.documentSnapshot(of: target)
+        let isOpaqueBundle = bundleID.map { InputMethodDeliveryVerification.opaqueSnapshotBundleIDs.contains($0) } ?? false
+        if !isOpaqueBundle && before.hasPositiveMetric {
+            clientReportsDocumentState = true
+        }
+        let strategy = InputMethodDeliveryVerification.strategy(
+            before: before,
+            bundleID: bundleID,
+            clientReportsDocumentState: clientReportsDocumentState
+        )
+        let generation = deliveryGeneration
         let text = state.text
 
-        // Stage 1: direct insertText (fast path — works natively in Antigravity/AppKit).
-        insertCommitted(text, client: target)
+        // Mark as delivered immediately so a deactivate/reactivate cycle can never replay the same requestID.
+        inFlightDeliveryRequestID = state.requestID
+        deliveredRequestID = state.requestID
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.07) { [weak self] in
-            guard let self else { return }
-            let after1 = Self.documentSnapshot(of: target)
-            Self.bridgeLog.notice(
-                "IMK deliver stage=direct bundle=\(bundleID, privacy: .public) before=(\(before.selectedLocation),\(before.documentLength)) after=(\(after1.selectedLocation),\(after1.documentLength)) chars=\(text.count) multiline=\(text.contains("\n"))"
-            )
-            if InputMethodDeliveryVerification.didClientMutate(before: before, after: after1) {
-                self.deliveredRequestID = state.requestID
-                self.inFlightDeliveryRequestID = nil
-                self.bridge.markConsumed(state)
-                return
-            }
+        // IMK callbacks run on the main thread, but IMKInputController / IMKTextInput
+        // lack @MainActor annotations in Swift 6.2. Box the weak controller and target
+        // so delayed main-queue steps compile cleanly without retain cycles or races.
+        final class WeakController: @unchecked Sendable {
+            weak var value: InputMethodController?
+            init(_ value: InputMethodController) { self.value = value }
+        }
+        struct MainThreadTarget: @unchecked Sendable {
+            let value: IMKTextInput
+        }
+        let weakController = WeakController(self)
+        let mainTarget = MainThreadTarget(value: target)
 
-            // Stage 2: wrap insertText inside an active composition session
-            // (setMarkedText -> insertText), matching how Pinyin commits in Chromium/Codex.
+        switch strategy {
+        case .singleShotComposed:
             let marker = InputMethodDeliveryVerification.compositionPreviewMarker(for: text)
             target.setMarkedText(
                 marker,
                 selectionRange: NSRange(location: (marker as NSString).length, length: 0),
                 replacementRange: NSRange(location: NSNotFound, length: 0)
             )
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
-                guard let self else { return }
-                self.insertCommitted(text, client: target)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.07) { [weak self] in
-                    guard let self else { return }
-                    let after2 = Self.documentSnapshot(of: target)
-                    Self.bridgeLog.notice(
-                        "IMK deliver stage=composed bundle=\(bundleID, privacy: .public) before=(\(before.selectedLocation),\(before.documentLength)) after=(\(after2.selectedLocation),\(after2.documentLength)) chars=\(text.count) multiline=\(text.contains("\n"))"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) {
+                guard let self = weakController.value else { return }
+                let target = mainTarget.value
+                guard self.deliveryGeneration == generation else {
+                    target.setMarkedText(
+                        "",
+                        selectionRange: NSRange(location: 0, length: 0),
+                        replacementRange: NSRange(location: NSNotFound, length: 0)
                     )
-                    self.deliveredRequestID = state.requestID
+                    if self.inFlightDeliveryRequestID == state.requestID {
+                        self.inFlightDeliveryRequestID = nil
+                    }
+                    _ = self.bridge.update(.failed, from: state, text: "", message: "imk_deactivated")
+                    return
+                }
+                self.insertCommitted(text, client: target)
+                self.inFlightDeliveryRequestID = nil
+                self.bridge.markConsumed(state)
+
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.07) {
+                    guard let self = weakController.value, self.deliveryGeneration == generation else { return }
+                    let after = Self.documentSnapshot(of: mainTarget.value)
+                    Self.bridgeLog.notice(
+                        "IMK deliver stage=composed-single bundle=\(bundleLabel, privacy: .public) before=(\(before.selectedLocation),\(before.documentLength)) after=(\(after.selectedLocation),\(after.documentLength)) chars=\(text.count) multiline=\(text.contains("\n"))"
+                    )
+                    if !isOpaqueBundle && after.hasPositiveMetric {
+                        self.clientReportsDocumentState = true
+                    }
+                }
+            }
+
+        case .verifiedDirectThenComposed:
+            // Stage 1: direct insertText (fast path — works natively in Antigravity/AppKit).
+            insertCommitted(text, client: target)
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.07) {
+                guard let self = weakController.value, self.deliveryGeneration == generation else { return }
+                let target = mainTarget.value
+                let after1 = Self.documentSnapshot(of: target)
+                Self.bridgeLog.notice(
+                    "IMK deliver stage=direct bundle=\(bundleLabel, privacy: .public) before=(\(before.selectedLocation),\(before.documentLength)) after=(\(after1.selectedLocation),\(after1.documentLength)) chars=\(text.count) multiline=\(text.contains("\n"))"
+                )
+                if InputMethodDeliveryVerification.didClientMutate(
+                    before: before,
+                    after: after1,
+                    clientReportsDocumentState: true
+                ) {
                     self.inFlightDeliveryRequestID = nil
-                    if InputMethodDeliveryVerification.didClientMutate(before: before, after: after2) {
-                        self.bridge.markConsumed(state)
-                    } else {
-                        _ = self.bridge.update(.failed, from: state, text: "", message: "imk_rejected")
+                    self.bridge.markConsumed(state)
+                    return
+                }
+
+                // Stage 2: proven no-op; wrap insertText inside an active composition session
+                // (setMarkedText -> insertText), matching how Pinyin commits in Chromium/Codex.
+                let marker = InputMethodDeliveryVerification.compositionPreviewMarker(for: text)
+                target.setMarkedText(
+                    marker,
+                    selectionRange: NSRange(location: (marker as NSString).length, length: 0),
+                    replacementRange: NSRange(location: NSNotFound, length: 0)
+                )
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) {
+                    guard let self = weakController.value else { return }
+                    let target = mainTarget.value
+                    guard self.deliveryGeneration == generation else {
+                        target.setMarkedText(
+                            "",
+                            selectionRange: NSRange(location: 0, length: 0),
+                            replacementRange: NSRange(location: NSNotFound, length: 0)
+                        )
+                        if self.inFlightDeliveryRequestID == state.requestID {
+                            self.inFlightDeliveryRequestID = nil
+                        }
+                        return
+                    }
+                    self.insertCommitted(text, client: target)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.07) {
+                        guard let self = weakController.value, self.deliveryGeneration == generation else { return }
+                        let after2 = Self.documentSnapshot(of: mainTarget.value)
+                        Self.bridgeLog.notice(
+                            "IMK deliver stage=composed bundle=\(bundleLabel, privacy: .public) before=(\(before.selectedLocation),\(before.documentLength)) after=(\(after2.selectedLocation),\(after2.documentLength)) chars=\(text.count) multiline=\(text.contains("\n"))"
+                        )
+                        self.inFlightDeliveryRequestID = nil
+                        if InputMethodDeliveryVerification.didClientMutate(
+                            before: before,
+                            after: after2,
+                            clientReportsDocumentState: true
+                        ) {
+                            self.bridge.markConsumed(state)
+                        } else {
+                            _ = self.bridge.update(.failed, from: state, text: "", message: "imk_rejected")
+                        }
                     }
                 }
             }
@@ -184,6 +277,7 @@ final class InputMethodController: IMKInputController {
             lastSessionPublishAt = Date()
         }
         if IsSecureEventInputEnabled() {
+            dismissAssociations()
             writingContext = nil
             sessionContext = ""
             previousChoice = ""
@@ -215,7 +309,10 @@ final class InputMethodController: IMKInputController {
 
         case .keyDown:
             // Let client apps handle Command shortcuts (Squirrel).
-            if modifiers.contains(.command) { break }
+            if modifiers.contains(.command) {
+                dismissAssociations()
+                break
+            }
             handled = handleKeyDown(event, modifiers: modifiers, client: sender)
 
         default:
@@ -245,7 +342,7 @@ final class InputMethodController: IMKInputController {
         if !RimeKeycode.modifierKeycodes.contains(keyCode) {
             guard let inferred = RimeKeycode.inferModifierKeycode(from: changes) else {
                 lastModifiers = modifiers
-                rimeUpdate(client: sender)
+                rimeUpdateAfterFlagsChanged(rime: rime, client: sender)
                 return true
             }
             keyCode = inferred
@@ -283,9 +380,22 @@ final class InputMethodController: IMKInputController {
         }
 
         lastModifiers = modifiers
-        rimeUpdate(client: sender)
+        rimeUpdateAfterFlagsChanged(rime: rime, client: sender)
         // Modifier-only events are not typed into the client (Squirrel returns false).
         return false
+    }
+
+    private func rimeUpdateAfterFlagsChanged(rime: VibeVoiceRimeEngine, client sender: Any!) {
+        if showingAssociations {
+            if rime.isAsciiMode {
+                dismissAssociations()
+            } else if !rime.snapshot().preedit.isEmpty {
+                refresh(client: sender)
+            }
+            presentModeSwitchIfNeeded(client: sender)
+            return
+        }
+        rimeUpdate(client: sender)
     }
 
     private func handleKeyDown(
@@ -294,6 +404,89 @@ final class InputMethodController: IMKInputController {
         client sender: Any!
     ) -> Bool {
         guard let rime else { return false }
+
+        // Post-commit association mode: keep Space, Return, arrows, punctuation
+        // and pinyin typing flowing smoothly unless the user explicitly engages
+        // with the association bar via Tab, digits 1–9 (unmodified), or click.
+        if showingAssociations, !displayed.isEmpty {
+            let keyCode = Int(event.keyCode)
+            let chars = event.charactersIgnoringModifiers ?? event.characters ?? ""
+            switch keyCode {
+            case kVK_Escape:
+                dismissAssociations()
+                return true
+            case kVK_Tab:
+                return cycleHighlightWithTab(event: event, modifiers: modifiers)
+            case kVK_Space:
+                if highlight >= 0 {
+                    return commitAssociation(at: highlight, client: sender)
+                }
+                previousChoice = ""
+                dismissAssociations()
+            case kVK_Return, kVK_ANSI_KeypadEnter:
+                if highlight >= 0 {
+                    return commitAssociation(at: highlight, client: sender)
+                }
+                previousChoice = ""
+                dismissAssociations()
+                return false
+            case kVK_LeftArrow:
+                if highlight >= 0 {
+                    return moveHighlight(by: -1)
+                }
+                previousChoice = ""
+                dismissAssociations()
+                return false
+            case kVK_RightArrow:
+                if highlight >= 0 {
+                    return moveHighlight(by: 1)
+                }
+                previousChoice = ""
+                dismissAssociations()
+                return false
+            case kVK_UpArrow:
+                if highlight >= 0 {
+                    return changeCandidatePage(by: -1, client: sender)
+                }
+                previousChoice = ""
+                dismissAssociations()
+                return false
+            case kVK_DownArrow:
+                if highlight >= 0 {
+                    return changeCandidatePage(by: 1, client: sender)
+                }
+                previousChoice = ""
+                dismissAssociations()
+                return false
+            default:
+                if chars == "\t" {
+                    return cycleHighlightWithTab(event: event, modifiers: modifiers)
+                }
+                let hasModifier = !modifiers.intersection([.shift, .control, .option, .command]).isEmpty
+                if !hasModifier,
+                   let digit = digitSelectionIndex(from: chars)
+                    ?? digitSelectionIndex(keyCode: keyCode) {
+                    let absolute = pageStart + digit
+                    if displayed.indices.contains(absolute) {
+                        return commitAssociation(at: absolute, client: sender)
+                    }
+                }
+                dismissAssociations()
+            }
+        }
+
+        // Reset clause chaining on navigation/edit keys while idle.
+        if !showingAssociations && displayed.isEmpty && composing.isEmpty {
+            switch Int(event.keyCode) {
+            case kVK_Space, kVK_Return, kVK_ANSI_KeypadEnter,
+                 kVK_Delete, kVK_ForwardDelete, kVK_Tab,
+                 kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow,
+                 kVK_Escape:
+                previousChoice = ""
+            default:
+                break
+            }
+        }
 
         // Candidate-bar overrides: Core ML reranking changes display order, so
         // Space / digits / ←→ / Tab / Shift+Tab / ↑↓ must address `displayed`,
@@ -349,11 +542,15 @@ final class InputMethodController: IMKInputController {
         guard rimeKeycode != 0, rimeKeycode != 0xffffff else { return false }
 
         let rimeModifiers = RimeKeycode.osxModifiersToRime(modifiers: modifiers)
-        let handled = processKey(
+        let priorDocContext = documentContext
+        let result = processKeyResult(
             rimeKeycode, modifiers: rimeModifiers, engine: rime, client: sender
         )
         rimeUpdate(client: sender)
-        return handled
+        if composing.isEmpty, let commit = result.commit {
+            presentAssociations(afterCommitted: commit, priorDocumentContext: priorDocContext, client: sender)
+        }
+        return result.handled
     }
 
     private func processKey(
@@ -362,12 +559,42 @@ final class InputMethodController: IMKInputController {
         engine: VibeVoiceRimeEngine,
         client sender: Any!
     ) -> Bool {
+        processKeyResult(keycode, modifiers: modifiers, engine: engine, client: sender).handled
+    }
+
+    private func processKeyResult(
+        _ keycode: UInt32,
+        modifiers: UInt32,
+        engine: VibeVoiceRimeEngine,
+        client sender: Any!
+    ) -> (handled: Bool, commit: String?) {
         let result = engine.process(keycode: keycode, modifiers: modifiers)
         if let commit = result.commit {
-            previousChoice = ""
+            recordPreviousChoice(commit)
             insertCommitted(commit, client: sender)
         }
-        return result.handled
+        return result
+    }
+
+    private func activePreviousChoice(matching contextTail: String) -> String {
+        guard !previousChoice.isEmpty,
+              Date().timeIntervalSince(previousChoiceAt) <= 12,
+              contextTail.hasSuffix(previousChoice) else { return "" }
+        return previousChoice
+    }
+
+    private func recordPreviousChoice(_ text: String) {
+        let isCleanHan = (1...4).contains(text.count) && text.allSatisfy { character in
+            guard character.unicodeScalars.count == 1,
+                  let value = character.unicodeScalars.first?.value else { return false }
+            return (0x3400...0x9fff).contains(value)
+        }
+        if isCleanHan {
+            previousChoice = text
+            previousChoiceAt = Date()
+        } else {
+            previousChoice = ""
+        }
     }
 
     /// Consume commit text (already handled in processKey) and refresh preedit /
@@ -439,6 +666,11 @@ final class InputMethodController: IMKInputController {
 
     private func moveHighlight(by delta: Int, wrap: Bool = false) -> Bool {
         guard !displayed.isEmpty else { return true }
+        if highlight < 0 {
+            highlight = delta >= 0 ? pageStart : min(pageStart + pageSize, displayed.count) - 1
+            showCandidates(client: client())
+            return true
+        }
         let pageEnd = min(pageStart + pageSize, displayed.count) - 1
         let next = highlight + delta
         if next < pageStart {
@@ -478,11 +710,11 @@ final class InputMethodController: IMKInputController {
             let nextStart = pageStart + pageSize
             if nextStart < displayed.count {
                 pageStart = nextStart
-                highlight = pageStart
+                highlight = highlight < 0 ? -1 : pageStart
                 showCandidates(client: sender)
                 return true
             }
-            if !rimeIsLastPage, let rime {
+            if !showingAssociations, !rimeIsLastPage, let rime {
                 let key = RimeKeycode.osxKeycodeToRime(
                     keycode: UInt16(kVK_PageDown), keychar: nil, shift: false, caps: false
                 )
@@ -494,11 +726,11 @@ final class InputMethodController: IMKInputController {
         } else {
             if pageStart > 0 {
                 pageStart = max(0, pageStart - pageSize)
-                highlight = pageStart
+                highlight = highlight < 0 ? -1 : pageStart
                 showCandidates(client: sender)
                 return true
             }
-            if rimePageNumber > 0, let rime {
+            if !showingAssociations, rimePageNumber > 0, let rime {
                 let key = RimeKeycode.osxKeycodeToRime(
                     keycode: UInt16(kVK_PageUp), keychar: nil, shift: false, caps: false
                 )
@@ -521,6 +753,7 @@ final class InputMethodController: IMKInputController {
 
     private func refresh(client sender: Any!) {
         guard let rime else { return }
+        showingAssociations = false
         let snapshot = rime.snapshot()
         let wasComposing = !composing.isEmpty
         let pageChanged = snapshot.pageNumber != lastPageNumber
@@ -610,9 +843,9 @@ final class InputMethodController: IMKInputController {
 
     private func showCandidates(client sender: Any!) {
         let slice = Array(visibleSlice)
-        let selected = max(0, highlight - pageStart)
-        let hasPrev = pageStart > 0 || rimePageNumber > 0
-        let hasNext = pageStart + pageSize < displayed.count || !rimeIsLastPage
+        let selected = highlight >= 0 ? (highlight - pageStart) : -1
+        let hasPrev = pageStart > 0 || (!showingAssociations && rimePageNumber > 0)
+        let hasNext = pageStart + pageSize < displayed.count || (!showingAssociations && !rimeIsLastPage)
         let anchor = Self.insertionRect(from: sender)
         // IMK callbacks and NSButton actions both run on the main thread,
         // but IMKInputController's ObjC overrides lack @MainActor annotations.
@@ -645,6 +878,7 @@ final class InputMethodController: IMKInputController {
     }
 
     private func clearUI(client sender: Any!) {
+        showingAssociations = false
         composing = ""
         displayed = []
         highlight = 0
@@ -657,6 +891,67 @@ final class InputMethodController: IMKInputController {
             replacementRange: NSRange(location: NSNotFound, length: 0)
         )
         hideCandidates()
+    }
+
+    private func dismissAssociations() {
+        guard showingAssociations else { return }
+        showingAssociations = false
+        displayed = []
+        highlight = 0
+        pageStart = 0
+        hideCandidates()
+    }
+
+    private func presentAssociations(
+        afterCommitted committed: String,
+        priorDocumentContext: String,
+        client sender: Any!
+    ) {
+        guard !forcingCommit,
+              !IsSecureEventInputEnabled(),
+              !(rime?.isAsciiMode ?? false),
+              !committed.isEmpty else { return }
+        let fullContext = PredictionContext.mergeContext(
+            preceding: priorDocumentContext,
+            session: sessionContext
+        )
+        let suggestions = AssociationPredictor.shared.predict(
+            after: committed,
+            context: fullContext,
+            lexicon: .shared,
+            vocabulary: vocabulary
+        )
+        guard !suggestions.isEmpty else {
+            dismissAssociations()
+            return
+        }
+        showingAssociations = true
+        displayed = suggestions
+        highlight = -1
+        pageStart = 0
+        rimePageNumber = 0
+        rimeIsLastPage = true
+        showCandidates(client: sender)
+    }
+
+    private func commitAssociation(at index: Int, client sender: Any!) -> Bool {
+        guard showingAssociations, displayed.indices.contains(index) else { return false }
+        let candidate = displayed[index]
+        let priorDocContext = documentContext
+        let previous = activePreviousChoice(matching: sessionContext)
+        dismissAssociations()
+        insertCommitted(candidate.text, client: sender)
+        if !forcingCommit, !IsSecureEventInputEnabled(), vocabulary.enabled, sender is IMKTextInput {
+            vocabulary.acceptAssociation(candidate.text, after: previous)
+            lastVote = (candidate, PredictionContext(preedit: "", candidates: []), previous)
+            recordPreviousChoice(candidate.text)
+        }
+        presentAssociations(
+            afterCommitted: candidate.text,
+            priorDocumentContext: priorDocContext,
+            client: sender
+        )
+        return true
     }
 
     override func activateServer(_ sender: Any!) {
@@ -694,6 +989,8 @@ final class InputMethodController: IMKInputController {
     override func deactivateServer(_ sender: Any!) {
         bridgeTimer?.invalidate()
         bridgeTimer = nil
+        deliveryGeneration &+= 1
+        clientReportsDocumentState = false
         inFlightDeliveryRequestID = nil
         NotificationCenter.default.removeObserver(
             self,
@@ -702,6 +999,7 @@ final class InputMethodController: IMKInputController {
         )
         bridge.clearActiveSession(sessionID: voiceSessionID)
         MainActor.assumeIsolated { ModeSwitchHUD.shared.hide() }
+        dismissAssociations()
         hideCandidates()
         commitComposition(sender)
         lastVote = nil
@@ -712,6 +1010,10 @@ final class InputMethodController: IMKInputController {
 
     /// Squirrel commits the raw input buffer on force-commit (focus loss, etc.).
     override func commitComposition(_ sender: Any!) {
+        if showingAssociations {
+            dismissAssociations()
+            return
+        }
         forcingCommit = true
         defer { forcingCommit = false }
         guard let rime else {
@@ -748,29 +1050,39 @@ final class InputMethodController: IMKInputController {
     }
 
     private func commitCandidate(at index: Int, client sender: Any!) -> Bool {
+        if showingAssociations {
+            return commitAssociation(at: index, client: sender)
+        }
         guard displayed.indices.contains(index) else { return false }
         let candidate = displayed[index]
+        let priorDocContext = documentContext
         let committedPrefix = PredictionContext.committedPrefix(fromPreedit: composing)
         let rawBefore = rime?.rawInput ?? ""
         let pending = String(composing.dropFirst(committedPrefix.count))
         let vote = PredictionContext(preedit: pending, candidates: [])
-        let previous = (documentContext + committedPrefix).hasSuffix(previousChoice) ? previousChoice : ""
+        let previous = activePreviousChoice(matching: documentContext + committedPrefix)
         func accepted() {
             guard !forcingCommit, !IsSecureEventInputEnabled(), vocabulary.enabled,
                   sender is IMKTextInput else { return }
             ranker.record(candidate, context: vote)
             vocabulary.accept(candidate.text, code: pending, previous: previous)
             lastVote = (candidate, vote, previous)
-            previousChoice = candidate.text.count <= 4 ? candidate.text : ""
+            recordPreviousChoice(candidate.text)
         }
 
         // A personal completion replaces all *pending* keys. Do not segment
         // a typo as extra syllables or lose an inline prefix already chosen.
         if candidate.source == PersonalVocabulary.candidateSource || candidate.source == WritingContext.source {
             accepted()
-            insertCommitted(committedPrefix + candidate.text, client: sender)
+            let committed = committedPrefix + candidate.text
+            insertCommitted(committed, client: sender)
             rime?.clear()
             clearUI(client: sender)
+            presentAssociations(
+                afterCommitted: committed,
+                priorDocumentContext: priorDocContext,
+                client: sender
+            )
             return true
         }
 
@@ -789,19 +1101,35 @@ final class InputMethodController: IMKInputController {
 
         if isSynthetic {
             accepted()
-            return commitTextKeepingRemainder(
+            let ok = commitTextKeepingRemainder(
                 selectable.text,
                 rawBefore: rawBefore,
                 client: sender
             )
+            if ok, composing.isEmpty {
+                presentAssociations(
+                    afterCommitted: selectable.text,
+                    priorDocumentContext: priorDocContext,
+                    client: sender
+                )
+            }
+            return ok
         }
 
         guard let rime else {
-            return commitTextKeepingRemainder(
+            let ok = commitTextKeepingRemainder(
                 selectable.text,
                 rawBefore: rawBefore,
                 client: sender
             )
+            if ok, composing.isEmpty {
+                presentAssociations(
+                    afterCommitted: selectable.text,
+                    priorDocumentContext: priorDocContext,
+                    client: sender
+                )
+            }
+            return ok
         }
         guard let outcome = rime.selectCandidate(selectable.engineIndex) else { return false }
         accepted()
@@ -826,6 +1154,13 @@ final class InputMethodController: IMKInputController {
             ), !remaining.isEmpty {
                 feedLatinCode(remaining, client: sender)
             }
+        }
+        if composing.isEmpty {
+            presentAssociations(
+                afterCommitted: flushedText ?? selectable.text,
+                priorDocumentContext: priorDocContext,
+                client: sender
+            )
         }
         return true
     }

@@ -51,15 +51,60 @@ public struct IMKDocumentSnapshot: Equatable, Sendable {
     public var isReadable: Bool {
         selectedLocation != NSNotFound || documentLength != NSNotFound
     }
+
+    public var hasPositiveMetric: Bool {
+        (selectedLocation != NSNotFound && selectedLocation > 0)
+            || (selectedLength != NSNotFound && selectedLength > 0)
+            || (documentLength != NSNotFound && documentLength > 0)
+    }
+
+    public var isAllZero: Bool {
+        isReadable && !hasPositiveMetric
+    }
+}
+
+public enum IMKDeliveryStrategy: Equatable, Sendable {
+    case verifiedDirectThenComposed
+    case singleShotComposed
 }
 
 public enum InputMethodDeliveryVerification {
+    public static let opaqueSnapshotBundleIDs: Set<String> = [
+        "com.tencent.xinWeChat",
+        "com.tencent.qq",
+        "com.alibaba.DingTalkMac",
+        "com.kingsoft.wpsoffice.mac",
+        "ru.keepcoder.Telegram",
+    ]
+
+    public static func strategy(
+        before: IMKDocumentSnapshot,
+        bundleID: String?,
+        clientReportsDocumentState: Bool
+    ) -> IMKDeliveryStrategy {
+        if let bundleID, opaqueSnapshotBundleIDs.contains(bundleID) {
+            return .singleShotComposed
+        }
+        guard before.isReadable else {
+            return .singleShotComposed
+        }
+        guard before.hasPositiveMetric || clientReportsDocumentState else {
+            return .singleShotComposed
+        }
+        return .verifiedDirectThenComposed
+    }
+
     public static func didClientMutate(
         before: IMKDocumentSnapshot,
-        after: IMKDocumentSnapshot
+        after: IMKDocumentSnapshot,
+        clientReportsDocumentState: Bool = false
     ) -> Bool {
         guard before.isReadable else { return true }
-        return after != before
+        if after != before { return true }
+        if before.isAllZero && !clientReportsDocumentState {
+            return true
+        }
+        return false
     }
 
     public static func compositionPreviewMarker(for text: String) -> String {

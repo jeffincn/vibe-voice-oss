@@ -20,6 +20,8 @@ public final class PinyinLexicon: @unchecked Sendable {
 
     private let lock = NSLock()
     private var index: [String: [PinyinLexiconEntry]] = [:]
+    private var wordWeights: [String: Int] = [:]
+    private var continuationIndex: [String: [PinyinLexiconEntry]] = [:]
     private var ready = false
     private var loading = false
 
@@ -86,8 +88,12 @@ public final class PinyinLexicon: @unchecked Sendable {
         var built = url.flatMap { Self.parse(url: $0) } ?? [:]
         Self.mergePhraseOverlay(&built, bundle: bundle)
         Self.mergeSharedCorrectionOverlay(&built)
+        let builtWeights = Self.buildWordWeights(from: built)
+        let builtContinuations = Self.buildContinuationIndex(from: built, wordWeights: builtWeights)
         lock.lock()
         index = built
+        wordWeights = builtWeights
+        continuationIndex = builtContinuations
         ready = !built.isEmpty
         loading = false
         lock.unlock()
@@ -119,11 +125,117 @@ public final class PinyinLexicon: @unchecked Sendable {
         if includeSharedCorrections {
             Self.mergeSharedCorrectionOverlay(&built)
         }
+        let builtWeights = Self.buildWordWeights(from: built)
+        let builtContinuations = Self.buildContinuationIndex(from: built, wordWeights: builtWeights)
         lock.lock()
         index = built
+        wordWeights = builtWeights
+        continuationIndex = builtContinuations
         ready = !built.isEmpty
         loading = false
         lock.unlock()
+    }
+
+    public func wordWeight(for text: String) -> Int {
+        guard !text.isEmpty else { return 0 }
+        lock.lock(); defer { lock.unlock() }
+        return wordWeights[text] ?? 0
+    }
+
+    public func continuations(forPrefix prefix: String, limit: Int = 12) -> [PinyinLexiconEntry] {
+        guard !prefix.isEmpty, limit > 0 else { return [] }
+        lock.lock(); defer { lock.unlock() }
+        guard let list = continuationIndex[prefix] else { return [] }
+        return list.count <= limit ? list : Array(list.prefix(limit))
+    }
+
+    private static let productiveSuffixes: Set<Character> = [
+        "者", "员", "师", "室", "院", "部", "组", "队", "区", "商",
+        "法", "框", "表", "仪", "器", "机", "版", "型", "率", "性",
+        "度", "量", "权", "期", "感", "化", "力", "值", "点", "站",
+        "线", "网", "业", "界", "场", "馆", "园", "店", "房", "车",
+        "票", "费", "证", "单", "书", "图", "卡", "链", "池", "栏",
+        "页", "项", "词", "码", "件", "集", "中", "里", "后", "前",
+        "上", "下", "内", "外", "间", "吗", "呢", "吧", "啊", "了",
+        "着", "过", "的", "好", "出", "到", "掉", "完", "人", "家",
+        "日", "年", "月", "会", "学", "市", "省", "国",
+    ]
+
+    private static func isHan(_ c: Character) -> Bool {
+        guard c.unicodeScalars.count == 1, let value = c.unicodeScalars.first?.value else { return false }
+        return (0x3400...0x9fff).contains(value)
+    }
+
+    static func buildWordWeights(from index: [String: [PinyinLexiconEntry]]) -> [String: Int] {
+        var weights: [String: Int] = [:]
+        for list in index.values {
+            for entry in list where !entry.text.isEmpty {
+                if let existing = weights[entry.text] {
+                    if entry.weight > existing {
+                        weights[entry.text] = entry.weight
+                    }
+                } else {
+                    weights[entry.text] = entry.weight
+                }
+            }
+        }
+        return weights
+    }
+
+    static func buildContinuationIndex(
+        from index: [String: [PinyinLexiconEntry]],
+        wordWeights: [String: Int]? = nil
+    ) -> [String: [PinyinLexiconEntry]] {
+        let weights = wordWeights ?? buildWordWeights(from: index)
+        var maxWordWeight: [String: Int] = [:]
+        for (text, weight) in weights where text.count >= 2 && text.allSatisfy(isHan) {
+            maxWordWeight[text] = weight
+        }
+
+        var buckets: [String: [String: Int]] = [:]
+        for (word, weight) in maxWordWeight {
+            let chars = Array(word)
+            let upper = min(chars.count - 1, 3)
+            for k in 1...upper {
+                let prefix = String(chars[0..<k])
+                let suffix = String(chars[k...])
+                guard !suffix.isEmpty else { continue }
+                if k == 1 {
+                    guard weight >= 120 else { continue }
+                    if suffix.count >= 2, weight < 1500 { continue }
+                } else {
+                    guard weight >= 240 else { continue }
+                    if suffix.count == 1 {
+                        guard let ch = suffix.first,
+                              productiveSuffixes.contains(ch) || weight >= 1500 else { continue }
+                    } else {
+                        guard (weights[suffix] ?? 0) >= 200 || weight >= 1500 else { continue }
+                    }
+                }
+                if let existing = buckets[prefix]?[suffix] {
+                    if weight > existing {
+                        buckets[prefix]?[suffix] = weight
+                    }
+                } else {
+                    buckets[prefix, default: [:]][suffix] = weight
+                }
+            }
+        }
+
+        var result: [String: [PinyinLexiconEntry]] = [:]
+        result.reserveCapacity(buckets.count)
+        for (prefix, suffixWeights) in buckets {
+            var list = suffixWeights.map { PinyinLexiconEntry(text: $0.key, weight: $0.value) }
+            list.sort { lhs, rhs in
+                if lhs.weight == rhs.weight { return lhs.text < rhs.text }
+                return lhs.weight > rhs.weight
+            }
+            if list.count > 12 {
+                list = Array(list.prefix(12))
+            }
+            result[prefix] = list
+        }
+        return result
     }
 
     public func entries(forCompactCode code: String) -> [PinyinLexiconEntry] {

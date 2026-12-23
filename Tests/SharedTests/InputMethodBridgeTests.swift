@@ -81,17 +81,56 @@ struct InputMethodBridgeTests {
     }
 
     @Test func imkDeliveryVerificationDetectsSilentNoOpAndHandlesUnreadableClients() {
-        let before = IMKDocumentSnapshot(selectedLocation: 0, selectedLength: 0, documentLength: 0)
-        let unchanged = IMKDocumentSnapshot(selectedLocation: 0, selectedLength: 0, documentLength: 0)
+        let zero = IMKDocumentSnapshot(selectedLocation: 0, selectedLength: 0, documentLength: 0)
         let cursorMoved = IMKDocumentSnapshot(selectedLocation: 12, selectedLength: 0, documentLength: 0)
         let lengthChanged = IMKDocumentSnapshot(selectedLocation: 0, selectedLength: 0, documentLength: 12)
+        let nonZero = IMKDocumentSnapshot(selectedLocation: 44, selectedLength: 0, documentLength: 0)
+        let nonZeroAfter = IMKDocumentSnapshot(selectedLocation: 72, selectedLength: 0, documentLength: 0)
         let unreadable = IMKDocumentSnapshot(selectedLocation: NSNotFound, selectedLength: 0, documentLength: NSNotFound)
 
-        #expect(!InputMethodDeliveryVerification.didClientMutate(before: before, after: unchanged))
-        #expect(InputMethodDeliveryVerification.didClientMutate(before: before, after: cursorMoved))
-        #expect(InputMethodDeliveryVerification.didClientMutate(before: before, after: lengthChanged))
+        #expect(!zero.hasPositiveMetric)
+        #expect(zero.isAllZero)
+        #expect(cursorMoved.hasPositiveMetric)
+        #expect(!cursorMoved.isAllZero)
+        #expect(lengthChanged.hasPositiveMetric)
+        #expect(!lengthChanged.isAllZero)
+        #expect(!unreadable.hasPositiveMetric)
+        #expect(!unreadable.isAllZero)
+
+        #expect(InputMethodDeliveryVerification.didClientMutate(before: zero, after: zero, clientReportsDocumentState: false))
+        #expect(!InputMethodDeliveryVerification.didClientMutate(before: zero, after: zero, clientReportsDocumentState: true))
+        #expect(!InputMethodDeliveryVerification.didClientMutate(before: nonZero, after: nonZero, clientReportsDocumentState: false))
+        #expect(InputMethodDeliveryVerification.didClientMutate(before: nonZero, after: nonZeroAfter, clientReportsDocumentState: false))
+        #expect(InputMethodDeliveryVerification.didClientMutate(before: zero, after: cursorMoved, clientReportsDocumentState: true))
+        #expect(InputMethodDeliveryVerification.didClientMutate(before: zero, after: lengthChanged, clientReportsDocumentState: true))
         #expect(InputMethodDeliveryVerification.didClientMutate(before: unreadable, after: unreadable))
         #expect(InputMethodDeliveryVerification.compositionPreviewMarker(for: "\n\n你好") == "你")
         #expect(InputMethodDeliveryVerification.compositionPreviewMarker(for: "\n") == " ")
+    }
+
+    @Test func imkDeliveryStrategyAvoidsRetryingOpaqueAndUnprovenClients() {
+        let zero = IMKDocumentSnapshot(selectedLocation: 0, selectedLength: 0, documentLength: 0)
+        let nonZero = IMKDocumentSnapshot(selectedLocation: 12, selectedLength: 0, documentLength: 12)
+        let lengthOnly = IMKDocumentSnapshot(selectedLocation: 0, selectedLength: 0, documentLength: 5)
+        let unreadable = IMKDocumentSnapshot(selectedLocation: NSNotFound, selectedLength: 0, documentLength: NSNotFound)
+
+        #expect(InputMethodDeliveryVerification.strategy(
+            before: nonZero, bundleID: "com.tencent.xinWeChat", clientReportsDocumentState: true
+        ) == .singleShotComposed)
+        #expect(InputMethodDeliveryVerification.strategy(
+            before: zero, bundleID: "com.example.unknown", clientReportsDocumentState: false
+        ) == .singleShotComposed)
+        #expect(InputMethodDeliveryVerification.strategy(
+            before: zero, bundleID: "com.example.proven", clientReportsDocumentState: true
+        ) == .verifiedDirectThenComposed)
+        #expect(InputMethodDeliveryVerification.strategy(
+            before: nonZero, bundleID: "com.example.unknown", clientReportsDocumentState: false
+        ) == .verifiedDirectThenComposed)
+        #expect(InputMethodDeliveryVerification.strategy(
+            before: lengthOnly, bundleID: "com.example.unknown", clientReportsDocumentState: false
+        ) == .verifiedDirectThenComposed)
+        #expect(InputMethodDeliveryVerification.strategy(
+            before: unreadable, bundleID: "com.example.proven", clientReportsDocumentState: true
+        ) == .singleShotComposed)
     }
 }

@@ -85,6 +85,7 @@ final class InputMethodHelpPanel {
             · Tab / Shift+Tab — 前后切换高亮（部分 App 如 Cursor 可能截获 Tab，可用左右方向键）
             · ← / → — 移动高亮
             · ↑ / ↓ — 翻页
+            · 上屏后联想词 — 数字 1–9 或点击上屏；Tab 进入高亮后可用空格 / 回车 / 方向键选择；Esc 收起
 
             输入与模式
             · 左 Shift 轻点 — 中 / 英切换（出现 中↔英 提示）
@@ -115,6 +116,7 @@ final class InputMethodHelpPanel {
         · Tab / Shift+Tab — move highlight (some apps like Cursor may steal Tab; use ← → instead)
         · ← / → — move highlight
         · ↑ / ↓ — previous / next page
+        · Post-commit associations — digits 1–9 or click to commit; Tab to highlight then Space / Return / arrows; Esc to dismiss
 
         Typing & mode
         · Tap left Shift — Chinese / English toggle (中↔英 HUD)

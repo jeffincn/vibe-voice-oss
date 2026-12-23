@@ -88,6 +88,8 @@ private final class CandidateButton: NSButton {
             toolTip = candidate.text + " · 常用词"
         case WritingContext.source:
             toolTip = candidate.text + " · 上下文联想"
+        case AssociationPredictor.candidateSource:
+            toolTip = candidate.text + " · 联想词"
         case ReasoningCandidate.source:
             toolTip = candidate.text + (candidate.comment == "fuzzy" ? " · 模糊音" : " · 智能组句")
         case PinyinTypoCorrector.typoFixSource:

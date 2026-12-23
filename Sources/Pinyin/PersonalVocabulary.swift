@@ -8,20 +8,38 @@ public final class PersonalVocabulary: @unchecked Sendable {
     public static let shared = PersonalVocabulary()
     public static let candidateSource = "personal"
     private static let capacity = 768
+    private static let transitionCapacity = 2048
     private static let lifetime: TimeInterval = 90 * 86_400
     private static let disabledKey = "personalVocabulary.disabled"
 
     private let file: URL
+    private let transitionsFile: URL
     private let defaults: UserDefaults?
     private let writer = DispatchQueue(label: "app.linghan.vocabulary", qos: .utility)
     private let cacheLock = NSLock()
     private var cachedInode: ino_t?
     private var cache: [Term] = []
+    private var termMapCache: [String: Term] = [:]
+    private var cachedTransitionInode: ino_t?
+    private var transitionCache: [String: [Transition]] = [:]
+
+    public struct TransitionHit: Equatable, Sendable {
+        public let text: String
+        public let strength: Double
+        public let confirmed: Bool
+
+        public init(text: String, strength: Double, confirmed: Bool) {
+            self.text = text
+            self.strength = strength
+            self.confirmed = confirmed
+        }
+    }
 
     public init(directory: URL? = nil, defaults: UserDefaults? = nil) {
         let base = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("VibeVoiceOSS/PersonalVocabulary", isDirectory: true)
         file = base.appendingPathComponent("terms.v1.json")
+        transitionsFile = base.appendingPathComponent("transitions.v1.json")
         self.defaults = defaults ?? UserDefaults(suiteName: CandidateRankerFactory.defaultsSuiteName)
     }
 
@@ -45,6 +63,49 @@ public final class PersonalVocabulary: @unchecked Sendable {
             let age = max(0, now.timeIntervalSince(last))
             return Double(typed + spoken) / (1 + age / (14 * 86_400))
         }
+    }
+
+    private struct Transition: Codable {
+        var from: String
+        var to: String
+        var typed = 0
+        var spoken = 0
+        var picked = 0
+        var last: Date
+
+        var isConfirmed: Bool { picked >= 1 || (typed + spoken) >= 2 }
+
+        func strength(_ now: Date) -> Double {
+            let raw = Double(typed) + Double(picked) * 1.5 + Double(spoken) * 0.85
+            let age = max(0, now.timeIntervalSince(last))
+            return raw / (1 + age / (21 * 86_400))
+        }
+    }
+
+    private static func cleanHanWord(_ text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...4).contains(trimmed.count), trimmed.allSatisfy(isHan) else { return nil }
+        return trimmed
+    }
+
+    private static func trailingHanWord(_ text: String) -> String? {
+        var chars: [Character] = []
+        for c in text.reversed() {
+            if isHan(c) {
+                chars.append(c)
+                if chars.count == 4 { break }
+            } else if !chars.isEmpty {
+                break
+            } else {
+                return nil
+            }
+        }
+        guard (1...4).contains(chars.count) else { return nil }
+        return String(chars.reversed())
+    }
+
+    private static func transitionKey(_ from: String, _ to: String) -> String {
+        "\(from)\u{1f}\(to)"
     }
 
     private static func isHan(_ c: Character) -> Bool {
@@ -96,11 +157,113 @@ public final class PersonalVocabulary: @unchecked Sendable {
     /// keystroke. 'previous' comes from this session's last selection only.
     public func accept(_ word: String, code: String, previous: String = "") {
         observe(word, previous: previous, code: code, spoken: false, delivered: nil)
+        recordTypedTransition(word, after: previous, picked: false)
+    }
+
+    /// Explicitly selecting a post-commit association confirms and reinforces
+    /// that transition habit immediately.
+    public func acceptAssociation(_ word: String, after previous: String) {
+        observe(word, previous: previous, code: "", spoken: false, delivered: nil)
+        recordTypedTransition(word, after: previous, picked: true)
     }
 
     /// Count ASR terms only if they survived post-processing and delivery.
     public func hear(_ transcript: String, delivered: String) {
         observe(transcript, previous: "", code: "", spoken: true, delivered: delivered)
+        recordSpokenTransitions(transcript: transcript, delivered: delivered)
+    }
+
+    private func recordTypedTransition(_ word: String, after previous: String, picked: Bool) {
+        guard enabled,
+              let from = Self.trailingHanWord(previous),
+              let to = Self.cleanHanWord(word),
+              from != to else { return }
+        let generation = defaults?.string(forKey: "personalVocabulary.generation")
+        writer.async { [self] in
+            guard enabled else { return }
+            let now = Date()
+            modifyTransitions { map in
+                guard enabled, generation == defaults?.string(forKey: "personalVocabulary.generation") else { return }
+                let key = Self.transitionKey(from, to)
+                var item = map[key] ?? Transition(from: from, to: to, last: now)
+                item.typed = min(64, item.typed + 1)
+                if picked {
+                    item.picked = min(64, item.picked + 1)
+                }
+                item.last = now
+                map[key] = item
+            }
+        }
+    }
+
+    private func recordSpokenTransitions(transcript: String, delivered: String) {
+        guard enabled, !delivered.isEmpty, !transcript.isEmpty else { return }
+        let generation = defaults?.string(forKey: "personalVocabulary.generation")
+        writer.async { [self] in
+            guard enabled else { return }
+            let text = String(delivered.prefix(4096))
+            let clauses = Self.hanClauses(in: text)
+            let tokenizer = NLTokenizer(unit: .word)
+            tokenizer.setLanguage(.simplifiedChinese)
+            var pairs: [(String, String)] = []
+            var seen = Set<String>()
+            for clause in clauses where clause.count >= 2 {
+                tokenizer.string = clause
+                var tokens: [String] = []
+                tokenizer.enumerateTokens(in: clause.startIndex..<clause.endIndex) { range, _ in
+                    let token = String(clause[range])
+                    if (1...4).contains(token.count), token.allSatisfy(Self.isHan) {
+                        tokens.append(token)
+                    } else if !tokens.isEmpty {
+                        tokens.append("")
+                    }
+                    return true
+                }
+                guard tokens.count >= 2 else { continue }
+                for index in 0..<(tokens.count - 1) {
+                    let from = tokens[index]
+                    let to = tokens[index + 1]
+                    guard !from.isEmpty, !to.isEmpty, from != to,
+                          transcript.contains(from), transcript.contains(to) else { continue }
+                    let key = Self.transitionKey(from, to)
+                    guard seen.insert(key).inserted else { continue }
+                    pairs.append((from, to))
+                    if pairs.count >= 128 { break }
+                }
+                if pairs.count >= 128 { break }
+            }
+            guard !pairs.isEmpty else { return }
+            let now = Date()
+            modifyTransitions { map in
+                guard enabled, generation == defaults?.string(forKey: "personalVocabulary.generation") else { return }
+                for (from, to) in pairs {
+                    let key = Self.transitionKey(from, to)
+                    var item = map[key] ?? Transition(from: from, to: to, last: now)
+                    item.spoken = min(64, item.spoken + 1)
+                    item.last = now
+                    map[key] = item
+                }
+            }
+        }
+    }
+
+    /// Split strictly on non-Han characters so punctuation, spaces, newlines
+    /// and ASCII tokens break clauses and never produce cross-clause bigrams.
+    private static func hanClauses(in text: String) -> [String] {
+        var clauses: [String] = []
+        var current = ""
+        for character in text {
+            if isHan(character) {
+                current.append(character)
+            } else if !current.isEmpty {
+                clauses.append(current)
+                current = ""
+            }
+        }
+        if !current.isEmpty {
+            clauses.append(current)
+        }
+        return clauses
     }
 
     private func observe(_ input: String, previous: String, code: String, spoken: Bool, delivered: String?) {
@@ -155,6 +318,15 @@ public final class PersonalVocabulary: @unchecked Sendable {
                     terms[key] = term.typed + term.spoken == 0 ? nil : term
                 }
             }
+            if let from = Self.trailingHanWord(previous), let to = Self.cleanHanWord(word) {
+                let key = Self.transitionKey(from, to)
+                modifyTransitions { map in
+                    guard var item = map[key] else { return }
+                    item.typed = max(0, item.typed - 1)
+                    item.picked = max(0, item.picked - 1)
+                    map[key] = (item.typed + item.spoken + item.picked) == 0 ? nil : item
+                }
+            }
         }
     }
 
@@ -169,6 +341,79 @@ public final class PersonalVocabulary: @unchecked Sendable {
                 return a > b
             }
             .prefix(max(0, limit)).map(\.text)
+    }
+
+    /// Current decayed unigram habit strength for a word (0 when absent or expired).
+    public func wordStrength(for word: String) -> Double {
+        guard enabled, !word.isEmpty else { return 0 }
+        let now = Date()
+        return cacheLock.withLock {
+            refreshTermCacheLocked()
+            guard let term = termMapCache[word],
+                  now.timeIntervalSince(term.last) < Self.lifetime else { return 0 }
+            return term.strength(now)
+        }
+    }
+
+    /// Learned bigram transitions following `previous`, confirmed habits first.
+    public func transitions(after previous: String, limit: Int = 12) -> [TransitionHit] {
+        guard enabled, !previous.isEmpty, limit > 0 else { return [] }
+        let now = Date()
+        let items = cacheLock.withLock { () -> [Transition] in
+            refreshTransitionCacheLocked()
+            return (transitionCache[previous] ?? []).filter {
+                now.timeIntervalSince($0.last) < Self.lifetime && ($0.typed + $0.spoken + $0.picked) > 0
+            }
+        }
+        return items
+            .map { TransitionHit(text: $0.to, strength: $0.strength(now), confirmed: $0.isConfirmed) }
+            .sorted { lhs, rhs in
+                if lhs.confirmed != rhs.confirmed { return lhs.confirmed }
+                if lhs.strength != rhs.strength { return lhs.strength > rhs.strength }
+                return lhs.text < rhs.text
+            }
+            .prefix(limit)
+            .map { $0 }
+    }
+
+    /// Post-commit next-word continuations from the user's personal vocabulary.
+    /// Requires `strength >= 1.5` so a single one-off phrase never leaks as noise.
+    public func continuations(
+        afterCommitted committed: String,
+        context: String = "",
+        limit: Int = 9
+    ) -> [(text: String, strength: Double)] {
+        guard enabled, !committed.isEmpty, limit > 0 else { return [] }
+        let now = Date()
+        let tail = context.hasSuffix(committed) ? String(context.suffix(5)) : String(committed.suffix(5))
+        var bestByText: [String: Double] = [:]
+        for term in snapshot(now) {
+            let strength = term.strength(now)
+            guard strength >= 1.5, term.text.count >= 2 else { continue }
+            for n in (1..<term.text.count).reversed() {
+                if n == 1 && committed.count > 1 { continue }
+                let prefix = term.text.prefix(n)
+                guard tail.hasSuffix(prefix) else { continue }
+                let rest = String(term.text.dropFirst(n))
+                guard !rest.isEmpty else { continue }
+                let score = strength + Double(n) * 0.5
+                if let existing = bestByText[rest] {
+                    if score > existing {
+                        bestByText[rest] = score
+                    }
+                } else {
+                    bestByText[rest] = score
+                }
+                break
+            }
+        }
+        return bestByText
+            .sorted { lhs, rhs in
+                if lhs.value == rhs.value { return lhs.key < rhs.key }
+                return lhs.value > rhs.value
+            }
+            .prefix(limit)
+            .map { (text: $0.key, strength: $0.value) }
     }
 
     /// Apply after Core ML so the user's choices can affect a successful model
@@ -259,20 +504,91 @@ public final class PersonalVocabulary: @unchecked Sendable {
         }
     }
 
+    private func refreshTermCacheLocked() {
+        var metadata = stat()
+        guard stat(file.path, &metadata) == 0 else {
+            cache = []
+            termMapCache = [:]
+            cachedInode = nil
+            return
+        }
+        if cachedInode != metadata.st_ino {
+            let loaded = read()
+            cache = loaded
+            var map: [String: Term] = [:]
+            map.reserveCapacity(loaded.count)
+            for term in loaded {
+                map[term.text] = term
+            }
+            termMapCache = map
+            cachedInode = metadata.st_ino
+        }
+    }
+
     private func snapshot(_ now: Date) -> [Term] {
         guard enabled else { return [] }
         return cacheLock.withLock {
-            var metadata = stat()
-            guard stat(file.path, &metadata) == 0 else {
-                cache = []
-                cachedInode = nil
-                return []
-            }
-            if cachedInode != metadata.st_ino {
-                cache = read()
-                cachedInode = metadata.st_ino
-            }
+            refreshTermCacheLocked()
             return cache.filter { now.timeIntervalSince($0.last) < Self.lifetime }
+        }
+    }
+
+    private func readTransitions() -> [Transition] {
+        guard let data = try? Data(contentsOf: transitionsFile),
+              let rows = try? JSONDecoder().decode([Transition].self, from: data) else { return [] }
+        return rows.prefix(Self.transitionCapacity).filter {
+            (1...4).contains($0.from.count) && (1...4).contains($0.to.count)
+                && $0.from != $0.to
+                && $0.from.allSatisfy(Self.isHan) && $0.to.allSatisfy(Self.isHan)
+                && (0...64).contains($0.typed) && (0...64).contains($0.spoken) && (0...64).contains($0.picked)
+        }
+    }
+
+    private func refreshTransitionCacheLocked() {
+        var metadata = stat()
+        guard stat(transitionsFile.path, &metadata) == 0 else {
+            transitionCache = [:]
+            cachedTransitionInode = nil
+            return
+        }
+        if cachedTransitionInode != metadata.st_ino {
+            var grouped: [String: [Transition]] = [:]
+            for item in readTransitions() {
+                grouped[item.from, default: []].append(item)
+            }
+            transitionCache = grouped
+            cachedTransitionInode = metadata.st_ino
+        }
+    }
+
+    @discardableResult private func modifyTransitions(_ change: (inout [String: Transition]) -> Void) -> Bool {
+        let dir = transitionsFile.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            let fd = open(transitionsFile.path + ".lock", O_CREAT | O_RDWR, 0o600)
+            guard fd >= 0 else { return false }
+            defer { close(fd) }
+            guard flock(fd, LOCK_EX) == 0 else { return false }
+            let now = Date()
+            var map: [String: Transition] = [:]
+            for item in readTransitions() where now.timeIntervalSince(item.last) < Self.lifetime {
+                map[Self.transitionKey(item.from, item.to)] = item
+            }
+            change(&map)
+            let ordered = map.values.sorted { lhs, rhs in
+                if lhs.last != rhs.last { return lhs.last > rhs.last }
+                let ls = lhs.strength(now), rs = rhs.strength(now)
+                if ls != rs { return ls > rs }
+                if lhs.from != rhs.from { return lhs.from < rhs.from }
+                return lhs.to < rhs.to
+            }
+            try JSONEncoder().encode(Array(ordered.prefix(Self.transitionCapacity)))
+                .write(to: transitionsFile, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: transitionsFile.path)
+            return true
+        } catch {
+            return false
         }
     }
 
@@ -310,7 +626,18 @@ public final class PersonalVocabulary: @unchecked Sendable {
                 defaults.removeObject(forKey: key)
             }
         }
-        return writer.sync { modify { $0.removeAll() } }
+        return writer.sync {
+            let termsOK = modify { $0.removeAll() }
+            let transitionsOK = modifyTransitions { $0.removeAll() }
+            cacheLock.withLock {
+                cache = []
+                termMapCache = [:]
+                cachedInode = nil
+                transitionCache = [:]
+                cachedTransitionInode = nil
+            }
+            return termsOK && transitionsOK
+        }
     }
 
     func flush() { writer.sync {} }

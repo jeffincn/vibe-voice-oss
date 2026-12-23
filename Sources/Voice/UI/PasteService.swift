@@ -229,6 +229,7 @@ enum PasteService {
         "company.thebrowser.Browser", // Arc
         "com.tinyspeck.slackmacgap",
         "com.hnc.Discord",
+        "com.tencent.xinWeChat", // WeChat 4.x uses Qt custom views where AXSelectedText fails or cannot be verified reliably
     ]
 
     private static let pasteboardOnlyNameWords: Set<String> = [

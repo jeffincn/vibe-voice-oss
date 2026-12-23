@@ -51,6 +51,13 @@ final class PasteServiceTests: XCTestCase {
         XCTAssertEqual(axOnly.preferredMethod(bundleID: "com.google.antigravity", name: nil), .appleScript)
     }
 
+    func testWeChatPrefersPasteboardInsertion() {
+        let fullAccess = PasteAccess(accessibility: true, postEvents: true)
+        XCTAssertEqual(fullAccess.preferredMethod(bundleID: "com.tencent.xinWeChat", name: nil), .pasteboard)
+        let axOnly = PasteAccess(accessibility: true, postEvents: false)
+        XCTAssertEqual(axOnly.preferredMethod(bundleID: "com.tencent.xinWeChat", name: nil), .appleScript)
+    }
+
     func testPlainPasteMenuShortcutMatching() {
         XCTAssertTrue(PasteService.isPlainPasteMenuShortcut(cmdChar: "V", modifiers: 0, enabled: true))
         XCTAssertTrue(PasteService.isPlainPasteMenuShortcut(cmdChar: "v", modifiers: 0, enabled: nil))

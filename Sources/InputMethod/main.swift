@@ -142,6 +142,13 @@ private func runInputSourceCommand(_ command: InputSourceCommand) -> Int32 {
                 return 1
             }
         }
+        AssociationPredictor.shared.prepareForUse()
+        let assoc = AssociationPredictor.shared.predict(after: "攀登")
+        guard assoc.contains(where: { $0.text == "高峰" }) else {
+            fputs("error: missing bundled association entry for 攀登 → 高峰\n", stderr)
+            return 1
+        }
+        print("Associations passed: 攀登 → \(assoc.prefix(5).map(\.text).joined(separator: ", "))")
     }
     return 0
 }
