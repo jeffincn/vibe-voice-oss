@@ -1,6 +1,6 @@
 cask "vibe-voice-oss" do
-  version "0.9.1"
-  sha256 "72dd8e265dbb30ef592efbea2777b7ba380d867e21ff322cef64d8e302eef5a8"
+  version "0.9.4"
+  sha256 "20183ccb8eefb12e3d65a51b0741f145bffbd837164ae574a73b610661cd567f"
 
   url "https://github.com/jeffincn/vibe-voice-oss/releases/download/v#{version}/Linghan-v#{version}.zip"
   name "Linghan"
