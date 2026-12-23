@@ -55,7 +55,7 @@ if [[ -n "$console_user" && "$console_user" != "root" && "$console_user" != "log
     # makes the new binary take effect without a logout.
     /usr/bin/killall -u "$console_user" VibeVoiceInputMethod 2>/dev/null || true
     /usr/bin/killall -u "$console_user" TextInputMenuAgent 2>/dev/null || true
-    /usr/bin/killall -u "$console_user" TextInputSwitcher 2>/dev/null || true
+    /usr/bin/killall -9 -u "$console_user" TextInputSwitcher CursorUIViewService 2>/dev/null || true
 
     # Selecting the mode is what makes it reachable: because the mode declares
     # tsInputModeDefaultStateKey, macOS already counts it as enabled and so

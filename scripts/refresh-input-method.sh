@@ -127,6 +127,14 @@ fi
 /usr/bin/codesign --verify --deep --strict "$DESTINATION"
 VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$DESTINATION/Contents/Info.plist")
 
+# Clear TIS's cached bundle metadata so icon and label updates take effect immediately.
+USER_CACHE=$(/usr/bin/getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)
+if [[ -n "$USER_CACHE" ]]; then
+    /bin/rm -f \
+        "${USER_CACHE}com.apple.IntlDataCache.le" \
+        "${USER_CACHE}com.apple.IntlDataCache.le.kbdx"
+fi
+
 # Re-register the replaced bundle, then force-enable both its parent and mode.
 # macOS can otherwise retain a selected-but-inactive TIS record that passes
 # kTISPropertyInputSourceIsEnabled yet routes every key through ABC.
@@ -135,9 +143,10 @@ LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchS
 INPUT_METHOD_EXECUTABLE="$DESTINATION/Contents/MacOS/VibeVoiceInputMethod"
 "$INPUT_METHOD_EXECUTABLE" --register-input-source
 /usr/bin/killall VibeVoiceInputMethod 2>/dev/null || true
-# Menu icon / localized name changes need the menu agents restarted.
+# Menu icon / localized name changes need the menu and cursor switcher agents restarted.
+# TextInputSwitcher and CursorUIViewService ignore SIGTERM, so send SIGKILL so launchd/XPC relaunches them cleanly.
 /usr/bin/killall TextInputMenuAgent 2>/dev/null || true
-/usr/bin/killall TextInputSwitcher 2>/dev/null || true
+/usr/bin/killall -9 TextInputSwitcher CursorUIViewService 2>/dev/null || true
 "$INPUT_METHOD_EXECUTABLE" --enable-input-source
 "$INPUT_METHOD_EXECUTABLE" --select-input-source
 echo "If the Keyboard pane was already open, quit and reopen System Settings to reload the name and icon."

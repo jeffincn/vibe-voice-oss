@@ -2,22 +2,22 @@
 
 Linghan combines menu bar dictation and a macOS Pinyin input source. Dictate at the caret with on-device ASR or a configured endpoint. Type with Rime and local Core ML candidate ranking. The open-source project is **Vibe Voice OSS**.
 
-[Download 0.9.0](https://github.com/jeffincn/vibe-voice-oss/releases/tag/v0.9.0) · [Changelog](CHANGELOG.md) · [1.0.0 开发计划](docs/roadmap-1.0.0.md) · [License](LICENSE)
+[Download 0.9.1](https://github.com/jeffincn/vibe-voice-oss/releases/tag/v0.9.1) · [Changelog](CHANGELOG.md) · [1.0.0 开发计划](docs/roadmap-1.0.0.md) · [License](LICENSE)
 
 ![Linghan application icon, menu bar input source and candidate panel](docs/linghan-090.png)
 
 ## Install
 
-Requires **Apple Silicon and macOS 15 or later**. The 0.9.0 apps use Apple Development signatures. The installer package itself is unsigned and the release is not notarized. macOS may block these downloads. The source build below is an alternative.
+Requires **Apple Silicon and macOS 15 or later**. The 0.9.1 apps use Apple Development signatures. The installer package itself is unsigned and the release is not notarized. macOS may block these downloads. The source build below is an alternative.
 
-Download the components you need from the [0.9.0 release](https://github.com/jeffincn/vibe-voice-oss/releases/tag/v0.9.0). Each has a corresponding SHA-256 file.
+Download the components you need from the [0.9.1 release](https://github.com/jeffincn/vibe-voice-oss/releases/tag/v0.9.1). Each has a corresponding SHA-256 file.
 
-- **Dictation:** Unzip `Linghan-v0.9.0.zip` and move `Linghan.app` to Applications. Quit old versions before opening Linghan. Allow Microphone to record and Accessibility to insert text automatically. Choose **Prepare Model** in Settings for local WhisperKit or Qwen3-ASR, or configure your own ASR endpoint.
-- **Pinyin:** Install `Linghan-InputMethod-v0.9.0.pkg`. Reopen System Settings → Keyboard → Text Input → Edit. Use **+** → Chinese, Simplified → **Linghan** (灵翰) if it is not already listed. Switch to Linghan and type `nihao` then Space to enter 你好. Pinyin alone needs no microphone or Accessibility permission.
+- **Dictation:** Unzip `Linghan-v0.9.1.zip` and move `Linghan.app` to Applications. Quit old versions before opening Linghan. Allow Microphone to record and Accessibility to insert text automatically. Choose **Prepare Model** in Settings for local WhisperKit or Qwen3-ASR, or configure your own ASR endpoint.
+- **Pinyin:** Install `Linghan-InputMethod-v0.9.1.pkg`. Reopen System Settings → Keyboard → Text Input → Edit. Use **+** → Chinese, Simplified → **Linghan** (灵翰) if it is not already listed. Switch to Linghan and type `nihao` then Space to enter 你好. Pinyin alone needs no microphone or Accessibility permission.
 
 If an upgrade leaves a stale name or a blank icon, switch to ABC and remove and re-add just the Linghan entry. If macOS has not discovered the new input source, save your work and log out and back in.
 
-### Homebrew (dictation only in 0.9.0)
+### Homebrew (dictation only)
 
 ```zsh
 brew tap jeffincn/vibe-voice-oss https://github.com/jeffincn/vibe-voice-oss
@@ -34,9 +34,9 @@ brew update
 brew upgrade --cask jeffincn/vibe-voice-oss/vibe-voice-oss
 ```
 
-### Check for updates (source builds from build 120)
+### Check for updates
 
-In Linghan’s menu or **Settings → General**, click **Check for Updates**. For a newer stable version, choose **Update to … and Restart**. The app checks GitHub only on request. It compares release versions, not local build numbers. The published 0.9.0 binary (118) predates this control; use Homebrew or install the next release manually to get it.
+In Linghan’s menu or **Settings → General**, click **Check for Updates**. For a newer stable version, choose **Update to … and Restart**. The app checks GitHub only on request. It compares release versions, not local build numbers. The published 0.9.0 binary (118) predates this control; use Homebrew or install 0.9.1 manually to get it.
 
 Updates require a writable Linghan.app in Applications and a package signed by the same Apple team. The updater verifies the release SHA-256, signatures, IDs and versions before swapping files. It refreshes an existing, writable Pinyin input source when a newer input build is bundled. If the installation requires administrator privileges, use the release page and the macOS installer. It does not change your model or dictionary directories.
 
