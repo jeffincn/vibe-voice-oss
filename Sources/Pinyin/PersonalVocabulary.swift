@@ -307,10 +307,17 @@ public final class PersonalVocabulary: @unchecked Sendable {
         let generation = defaults?.string(forKey: "personalVocabulary.generation")
         writer.async { [self] in
             guard enabled else { return }
+            // Only merge split 2-char compounds (like `南坡`); never merge longer
+            // concatenated bigram pairs (like `攀登雪山`) back into one token.
+            let knownHan: Set<String> = cacheLock.withLock {
+                refreshTermCacheLocked()
+                return Set(termMapCache.keys.filter { $0.count == 2 })
+            }
             let pairs = SemanticSourceCleaner.extractTransitions(
                 transcript: transcript,
                 delivered: delivered,
-                allowBilingual: AssociationPreferences.isBilingualIDEEnabled(defaults: defaults)
+                allowBilingual: AssociationPreferences.isBilingualIDEEnabled(defaults: defaults),
+                protectedHanTerms: knownHan
             )
             guard !pairs.isEmpty else { return }
             let now = Date()

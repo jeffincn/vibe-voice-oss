@@ -35,4 +35,14 @@ struct SemanticSourceCleanerTests {
         )
         #expect(!hallucinated.contains { $0.from == "优化" && $0.to == "延迟" })
     }
+
+    @Test func mergesProtectedHanCompoundsSplitByTokenizer() {
+        let text = "我们准备攀登南坡"
+        let pairs = SemanticSourceCleaner.extractTransitions(
+            transcript: text,
+            delivered: text,
+            protectedHanTerms: ["南坡"]
+        )
+        #expect(pairs.contains { $0.from == "攀登" && $0.to == "南坡" })
+    }
 }

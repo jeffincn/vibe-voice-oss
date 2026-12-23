@@ -71,6 +71,7 @@ public enum SemanticSourceCleaner {
         delivered: String,
         allowBilingual: Bool = true,
         knownEnglishTokens: Set<String> = [],
+        protectedHanTerms: Set<String> = [],
         maxPairs: Int = 64
     ) -> [(from: String, to: String)] {
         guard !transcript.isEmpty, !delivered.isEmpty, maxPairs > 0 else { return [] }
@@ -86,12 +87,15 @@ public enum SemanticSourceCleaner {
         var seen = Set<String>()
 
         for clause in clauses {
-            let tokens = tokenizeClause(
+            let rawTokens = tokenizeClause(
                 clause,
                 tokenizer: tokenizer,
                 allowBilingual: allowBilingual,
                 lowerKnownEnglish: lowerKnownEnglish
             )
+            let tokens = protectedHanTerms.isEmpty
+                ? rawTokens
+                : mergeProtectedHanTerms(rawTokens, protected: protectedHanTerms)
             guard tokens.count >= 2 else { continue }
             for i in 0..<(tokens.count - 1) {
                 let from = tokens[i]
@@ -208,5 +212,46 @@ public enum SemanticSourceCleaner {
             }
         }
         return tokens
+    }
+
+    /// Re-merge adjacent single/short Han tokens when they form a known
+    /// protected compound that `NLTokenizer` split (e.g. `["南", "坡"]` → `["南坡"]`).
+    private static func mergeProtectedHanTerms(_ tokens: [String], protected: Set<String>) -> [String] {
+        guard tokens.count >= 2 else { return tokens }
+        var out: [String] = []
+        out.reserveCapacity(tokens.count)
+        var i = 0
+        while i < tokens.count {
+            var matchedLen = 0
+            var matchedWord = ""
+            let maxSpan = min(4, tokens.count - i)
+            if maxSpan >= 2 {
+                for span in stride(from: maxSpan, through: 2, by: -1) {
+                    var valid = true
+                    var joined = ""
+                    for j in i..<(i + span) {
+                        let tok = tokens[j]
+                        if tok.isEmpty || !tok.allSatisfy(isHan) {
+                            valid = false
+                            break
+                        }
+                        joined += tok
+                    }
+                    if valid, (2...4).contains(joined.count), protected.contains(joined) {
+                        matchedLen = span
+                        matchedWord = joined
+                        break
+                    }
+                }
+            }
+            if matchedLen > 0 {
+                out.append(matchedWord)
+                i += matchedLen
+            } else {
+                out.append(tokens[i])
+                i += 1
+            }
+        }
+        return out
     }
 }

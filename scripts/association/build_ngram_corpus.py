@@ -50,7 +50,27 @@ FUNCTION_WORDS: Set[str] = {
     "的", "了", "是", "在", "我", "有", "和", "就", "不", "都", "而", "及",
     "与", "着", "或", "均", "您", "被", "把", "从", "向", "以", "之", "其",
     "也", "很", "还", "再", "又", "但", "并", "且", "等", "这", "那", "此",
+    "为", "于", "中", "上", "下", "年", "月", "日", "个", "位", "名", "所",
+    "该", "至", "因", "由", "曾", "已", "将", "对", "可", "能", "会", "去",
 }
+
+# Strictly barred as non-curated corpus targets (bare function/date/unit/glued chars).
+CORPUS_TARGET_STOP_CHARS: Set[str] = {
+    "的", "了", "是", "在", "和", "与", "或", "及", "而", "为", "于", "中",
+    "等", "均", "您", "被", "把", "从", "向", "以", "之", "其", "年", "月",
+    "日", "个", "位", "名", "岁", "米", "亿", "万", "元", "号", "第", "各",
+    "某", "该", "此", "着", "著", "过", "得", "地", "下", "上", "后", "并",
+    "且", "对", "将", "他", "她", "它", "牠", "到", "出", "成", "局", "型",
+    "节", "版", "筋", "杆", "室", "国", "起",
+}
+
+CORPUS_ARTIFACT_TARGETS: Set[str] = {
+    "了一", "的第", "的书", "下的", "一场", "之行", "可做", "可作",
+    "而来", "而成", "一届", "一些", "一个", "一种", "一次", "第一",
+}
+
+CORPUS_BAD_PREFIXES = ("了", "的", "地", "得", "着", "著", "牠", "并", "且")
+CORPUS_BAD_SUFFIXES = ("的", "了", "着", "著")
 
 SENTENCE_ENDING_PARTICLES: Set[str] = {
     "啊", "呢", "吧", "吗", "啦", "哦", "哈", "呀", "哇", "呗", "嘛", "咯", "哟", "哎",
@@ -306,8 +326,13 @@ class Segmenter:
     """Dictionary-guided forward max-match segmenter (uses jieba if installed)."""
 
     def __init__(self, vocab: Set[str], protected: Set[str]) -> None:
-        self.vocab = vocab | protected
-        self.max_len = min(8, max((len(w) for w in self.vocab), default=4))
+        self.vocab = {w for w in (vocab | protected) if 1 <= len(w) <= 6}
+        self.first_char_max_len: Dict[str, int] = {}
+        for w in self.vocab:
+            ch = w[0]
+            ln = min(len(w), 4 if w not in protected else 6)
+            if ln > self.first_char_max_len.get(ch, 1):
+                self.first_char_max_len[ch] = ln
         self.use_jieba = jieba is not None
         if self.use_jieba:
             for term in protected:
@@ -331,16 +356,20 @@ class Segmenter:
 
     def _fmm(self, text: str) -> List[str]:
         out: List[str] = []
+        vocab = self.vocab
+        fmax = self.first_char_max_len
         i = 0
         n = len(text)
         while i < n:
+            max_l = fmax.get(text[i], 1)
             matched = None
-            upper = min(n, i + self.max_len)
-            for j in range(upper, i + 1, -1):
-                cand = text[i:j]
-                if cand in self.vocab:
-                    matched = cand
-                    break
+            if max_l > 1:
+                upper = n if i + max_l > n else i + max_l
+                for j in range(upper, i + 1, -1):
+                    cand = text[i:j]
+                    if cand in vocab:
+                        matched = cand
+                        break
             if matched is not None:
                 out.append(matched)
                 i += len(matched)
@@ -417,12 +446,16 @@ def build(args: argparse.Namespace) -> None:
 
     if args.profile == "core":
         max_vocab = 60_000
-        max_bigrams_total = 300_000
-        max_trigrams_total = 100_000
+        max_bigrams_total = 260_000
+        max_trigrams_total = 60_000
+        per_bi_corpus = 16
+        per_tri_corpus = 8
     else:
         max_vocab = 120_000
         max_bigrams_total = 1_000_000
         max_trigrams_total = 500_000
+        per_bi_corpus = 24
+        per_tri_corpus = 12
 
     dict_weights = load_pinyin_dict_unigrams(rime_dict, max_vocab - 4_000)
     protected = load_protected_terms(lexicon_dir)
@@ -501,13 +534,24 @@ def build(args: argparse.Namespace) -> None:
         total_unique_bi = float(sum(continuation_types.values())) or 1.0
         discount = 0.75
         for w1, target_map in bigram_targets_by_prev.items():
+            # Never emit non-curated bigrams triggered by sentence-ending particles.
+            if w1 in SENTENCE_ENDING_PARTICLES or w1 in CORPUS_TARGET_STOP_CHARS:
+                continue
+            if len(w1) == 1 and w1 not in {"跑", "提", "改", "写", "做", "看", "查", "找", "用", "问", "选", "学"}:
+                continue
             c_w1 = float(uni_counts[w1])
-            if c_w1 < 2:
+            if c_w1 < 4:
                 continue
             unique_next = len(target_map)
             alpha = (discount * unique_next) / c_w1
             for w2, c_12 in target_map.items():
-                if c_12 < 2 or (w1, w2) in BLOCKLIST_PAIRS:
+                if c_12 < 3 or (w1, w2) in BLOCKLIST_PAIRS:
+                    continue
+                if w2 in CORPUS_TARGET_STOP_CHARS or w2 in SENTENCE_ENDING_PARTICLES or w2 in CORPUS_ARTIFACT_TARGETS:
+                    continue
+                if w2.startswith(CORPUS_BAD_PREFIXES) or w2.endswith(CORPUS_BAD_SUFFIXES):
+                    continue
+                if not is_all_han(w2) or not (1 <= len(w2) <= 4):
                     continue
                 c_w2 = float(uni_counts[w2])
                 p_cont = max(1e-8, float(continuation_types[w2]) / total_unique_bi)
@@ -520,44 +564,52 @@ def build(args: argparse.Namespace) -> None:
 
                 is_func = w2 in FUNCTION_WORDS
                 if is_func:
-                    if pmi <= 1.2 or llr <= 30.0:
+                    if pmi <= 1.8 or llr <= 40.0:
+                        continue
+                elif len(w2) == 1:
+                    if pmi < 2.2 or llr < 40.0:
                         continue
                 else:
-                    if pmi < 0.0 or llr < 6.0:
+                    if pmi < 0.8 or llr < 18.0:
                         continue
 
                 flags = DOMAIN_GENERAL
-                if is_ascii_or_mixed(w2):
-                    flags |= POST_FLAG_ENGLISH_OR_MIXED
                 if is_func:
                     flags |= POST_FLAG_FUNCTION_WORD
                 bigrams[w1][w2] = (log10p, clamp(pmi, -6.4, 19.0), flags)
                 ensure_unigram(w1)
                 ensure_unigram(w2)
 
-        # Corpus trigrams
+        # Corpus trigrams (require cleaner multi-char context and >=3 observations).
         for (w0, w1), target_map in trigram_targets_by_pair.items():
+            if w1 in SENTENCE_ENDING_PARTICLES or w1 in CORPUS_TARGET_STOP_CHARS:
+                continue
+            if w0 in CORPUS_TARGET_STOP_CHARS or w0 in SENTENCE_ENDING_PARTICLES:
+                continue
+            if not is_all_han(w0) or not is_all_han(w1) or len(w1) < 2:
+                continue
             c_01 = float(bi_counts.get((w0, w1), 0))
-            if c_01 < 2:
+            if c_01 < 4:
                 continue
             unique_next = len(target_map)
             alpha = (discount * unique_next) / c_01
             for w2, c_012 in target_map.items():
-                if c_012 < 2 or (w1, w2) in BLOCKLIST_PAIRS:
+                if c_012 < 3 or (w1, w2) in BLOCKLIST_PAIRS:
                     continue
-                if w2 in FUNCTION_WORDS and c_012 < 4:
+                if not is_all_han(w2) or len(w2) < 2 or len(w2) > 4:
+                    continue
+                if w2 in FUNCTION_WORDS or w2 in CORPUS_TARGET_STOP_CHARS or w2 in SENTENCE_ENDING_PARTICLES or w2 in CORPUS_ARTIFACT_TARGETS:
+                    continue
+                if w2.startswith(CORPUS_BAD_PREFIXES) or w2.endswith(CORPUS_BAD_SUFFIXES):
                     continue
                 bi_lp = bigrams.get(w1, {}).get(w2, (-3.0, 0.0, 0))[0]
                 p_kn = max(c_012 - discount, 0.0) / c_01 + alpha * (10.0 ** bi_lp)
                 log10p = clamp(math.log10(max(p_kn, 1e-10)), -9.5, -0.05)
                 c_w2 = float(uni_counts[w2]) or 1.0
                 pmi = clamp(math.log2((c_012 / c_01) / (c_w2 / total_tokens)), -6.4, 19.0)
-                flags = DOMAIN_GENERAL
-                if is_ascii_or_mixed(w2):
-                    flags |= POST_FLAG_ENGLISH_OR_MIXED
-                if w2 in FUNCTION_WORDS:
-                    flags |= POST_FLAG_FUNCTION_WORD
-                trigrams[(w0, w1)][w2] = (log10p, pmi, flags)
+                if pmi < 1.2:
+                    continue
+                trigrams[(w0, w1)][w2] = (log10p, pmi, DOMAIN_GENERAL)
 
     # 2. Merge curated associations.tsv (highest-confidence anchors).
     for trigger, nexts in curated.items():
@@ -638,7 +690,9 @@ def build(args: argparse.Namespace) -> None:
 
     pruned_bigrams: Dict[str, List[Tuple[str, float, float, int]]] = {}
     for w1, m in bigrams.items():
-        ordered = sorted(m.items(), key=sort_key)[:24]
+        has_curated = any((fl & POST_FLAG_CURATED_OVERRIDE) != 0 for (_lp, _pmi, fl) in m.values())
+        cap = 24 if has_curated else per_bi_corpus
+        ordered = sorted(m.items(), key=sort_key)[:cap]
         pruned_bigrams[w1] = [(w, lp, pmi, fl) for w, (lp, pmi, fl) in ordered]
 
     # Global bigram cap
@@ -657,7 +711,9 @@ def build(args: argparse.Namespace) -> None:
 
     pruned_trigrams: Dict[Tuple[str, str], List[Tuple[str, float, float, int]]] = {}
     for key, m in trigrams.items():
-        ordered = sorted(m.items(), key=sort_key)[:12]
+        has_curated = any((fl & POST_FLAG_CURATED_OVERRIDE) != 0 for (_lp, _pmi, fl) in m.values())
+        cap = 12 if has_curated else per_tri_corpus
+        ordered = sorted(m.items(), key=sort_key)[:cap]
         pruned_trigrams[key] = [(w, lp, pmi, fl) for w, (lp, pmi, fl) in ordered]
 
     all_tri_count = sum(len(v) for v in pruned_trigrams.values())

@@ -132,6 +132,15 @@ fi
 RANKER="$IMK_STAGED/Contents/Resources/CandidateRanker"
 mkdir -p "$RANKER"
 xcrun coremlcompiler compile "$ROOT/Resources/InputMethod/CandidateRanker/VibeCandidateRanker.mlmodel" "$RANKER"
+if [[ -d "$ROOT/Resources/InputMethod/AssociationRanker/VibeAssociationRanker.mlpackage" ]]; then
+    ASSOC_RANKER="$IMK_STAGED/Contents/Resources/AssociationRanker"
+    mkdir -p "$ASSOC_RANKER"
+    xcrun coremlcompiler compile "$ROOT/Resources/InputMethod/AssociationRanker/VibeAssociationRanker.mlpackage" "$ASSOC_RANKER"
+    if [[ ! -d "$ASSOC_RANKER/VibeAssociationRanker.mlmodelc" ]]; then
+        echo "error: VibeAssociationRanker.mlmodelc failed to compile" >&2
+        exit 1
+    fi
+fi
 
 # Follow the linked libraries instead of copying every alias from a fixed
 # list of Homebrew formulae. Include transitive dependencies of the plugins.

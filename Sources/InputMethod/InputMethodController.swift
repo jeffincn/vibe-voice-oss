@@ -83,6 +83,8 @@ final class InputMethodController: IMKInputController {
     private var documentContext = ""
     private var writingContext: WritingContext?
     private lazy var embedding = NLEmbedding.wordEmbedding(for: .simplifiedChinese)
+    private lazy var associationTopicTracker = AssociationTopicTracker(embedding: embedding)
+    private let asyncSemanticProvider: AsyncSemanticAssociationProvider = NoOpAsyncSemanticProvider.shared
     private var sessionContext = ""
     /// True when librime reports no further engine pages after the current one.
     private var rimeIsLastPage = true
@@ -940,6 +942,19 @@ final class InputMethodController: IMKInputController {
         )
         let bundleID = (sender as? IMKTextInput)?.bundleIdentifier()
         let prevWord = (previousCommittedWord == committed) ? "" : previousCommittedWord
+        associationTopicTracker.switchHostApp(bundleID)
+        associationTopicTracker.ingestContext(fullContext)
+        let scene = AppSceneBucket.classify(bundleIdentifier: bundleID)
+        let asyncReq = AsyncSemanticRequest(
+            trigger: committed,
+            previousWord: prevWord,
+            contextTail: fullContext,
+            scene: scene,
+            allowBilingual: scene == .ideTerminal && AssociationPreferences.isBilingualIDEEnabled()
+        )
+        let asyncHits = asyncSemanticProvider.isAvailable
+            ? asyncSemanticProvider.cachedCandidates(for: asyncReq)
+            : []
         let suggestions = AssociationPredictor.shared.predict(
             after: committed,
             context: fullContext,
@@ -947,7 +962,10 @@ final class InputMethodController: IMKInputController {
             bundleIdentifier: bundleID,
             lexicon: .shared,
             vocabulary: vocabulary,
-            ngramStore: .shared
+            ngramStore: .shared,
+            topicTracker: associationTopicTracker,
+            ranker: AssociationRankerFactory.shared,
+            asyncCandidates: asyncHits
         )
         guard !suggestions.isEmpty else {
             dismissAssociations()
@@ -987,6 +1005,7 @@ final class InputMethodController: IMKInputController {
             }
             vocabulary.acceptAssociation(candidate.text, after: previous, bundleIdentifier: bundleID)
             vocabulary.recordSessionToken(candidate.text, bundleIdentifier: bundleID)
+            associationTopicTracker.observe(word: candidate.text)
             lastVote = (candidate, PredictionContext(preedit: "", candidates: []), previous)
             recordPreviousChoice(candidate.text)
         }
@@ -1112,6 +1131,7 @@ final class InputMethodController: IMKInputController {
             ranker.record(candidate, context: vote)
             vocabulary.accept(candidate.text, code: pending, previous: previous, bundleIdentifier: bundleID)
             vocabulary.recordSessionToken(candidate.text, bundleIdentifier: bundleID)
+            associationTopicTracker.observe(word: candidate.text)
             lastVote = (candidate, vote, previous)
             recordPreviousChoice(candidate.text)
         }

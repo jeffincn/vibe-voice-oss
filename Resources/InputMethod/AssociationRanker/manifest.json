@@ -1,0 +1,14 @@
+{
+  "modelID": "vibe-association-ranker",
+  "version": "1.1.0",
+  "format": "coreml-mlprogram",
+  "input": "features[48, 28]",
+  "output": "delta[48, 1]",
+  "dtype": "float32",
+  "minOS": "15.0",
+  "parameters": 1473,
+  "valCalibPairwiseAccuracy": 1.0,
+  "valRealPairwiseAccuracy": 0.97,
+  "realHeldoutPairs": 3000,
+  "purpose": "Batched L2 residual reranker trained on real held-out Wikipedia CN hard negatives + calibration pairs"
+}

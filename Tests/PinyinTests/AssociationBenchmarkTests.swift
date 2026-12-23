@@ -7,6 +7,7 @@ struct AssociationBenchmarkTests {
         let id: String
         let category: String
         let trigger: String
+        let context: String?
         let previousWord: String?
         let bundleIdentifier: String?
         let singleNoiseTyped: String?
@@ -68,6 +69,11 @@ struct AssociationBenchmarkTests {
             from: root.appendingPathComponent("Resources/InputMethod/RimeData/pinyin_simp.dict.yaml"),
             includeSharedCorrections: false
         )
+        let ranker = CoreMLAssociationRanker(
+            modelURL: root.appendingPathComponent("Resources/InputMethod/AssociationRanker/VibeAssociationRanker.mlmodelc")
+        )
+        #expect(ranker.isCoreMLActive)
+        let topicTracker = AssociationTopicTracker()
 
         // Ensure bilingual IDE toggle is on during benchmark.
         let suite = "linghan.bench.\(UUID())"
@@ -81,12 +87,18 @@ struct AssociationBenchmarkTests {
         }
 
         // Warm-up
-        _ = predictor.predictWithDiagnostics(
+        topicTracker.ingestContext("周末户外登山")
+        let warmup = predictor.predictWithDiagnostics(
             after: "攀登",
+            context: "周末户外登山",
             lexicon: lexicon,
             vocabulary: vocab,
-            ngramStore: ngram
+            ngramStore: ngram,
+            topicTracker: topicTracker,
+            ranker: ranker
         )
+        #expect(warmup.usedCoreMLRanker)
+        topicTracker.reset()
 
         var badCaseViolations = 0
         var positiveCount = 0
@@ -109,13 +121,20 @@ struct AssociationBenchmarkTests {
                 vocab.clear()
             }
 
+            topicTracker.reset()
+            if let ctx = c.context, !ctx.isEmpty {
+                topicTracker.ingestContext(ctx)
+            }
             let diag = predictor.predictWithDiagnostics(
                 after: c.trigger,
+                context: c.context ?? "",
                 previousWord: c.previousWord ?? "",
                 bundleIdentifier: c.bundleIdentifier,
                 lexicon: lexicon,
                 vocabulary: vocab,
-                ngramStore: ngram
+                ngramStore: ngram,
+                topicTracker: topicTracker,
+                ranker: ranker
             )
             latencies.append(diag.latencyMs)
             let texts = diag.candidates.map(\.text)
@@ -212,8 +231,8 @@ struct AssociationBenchmarkTests {
 
         #expect(badCaseViolations == 0)
         #expect(negAcc >= 0.90)
-        #expect(mrrAt3 >= 0.70)
-        #expect(recallAt5 >= 0.85)
+        #expect(mrrAt3 >= 0.75)
+        #expect(recallAt5 >= 0.88)
         #expect(report.latencyP95Ms < 5.0)
         #expect(report.latencyP99Ms < 15.0)
     }
