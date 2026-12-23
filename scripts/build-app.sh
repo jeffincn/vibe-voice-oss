@@ -123,6 +123,9 @@ if [[ -d "$ROOT/Resources/InputMethod/RimeData" ]]; then
 fi
 if [[ -d "$ROOT/Resources/InputMethod/Lexicon" ]]; then
     ditto "$ROOT/Resources/InputMethod/Lexicon" "$IMK_STAGED/Contents/Resources/Lexicon"
+    if [[ ! -f "$IMK_STAGED/Contents/Resources/Lexicon/associations.ngram.bin" ]]; then
+        echo "warning: associations.ngram.bin missing from bundle Lexicon/" >&2
+    fi
 fi
 # Build the published model spec with the target SDK. A missing model can
 # fall back at runtime, but a release must pass actual packaged inference.

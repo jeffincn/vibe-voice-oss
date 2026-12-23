@@ -1,5 +1,16 @@
 # Changelog
 
+## Linghan / 灵翰 0.9.2
+
+Dictation build 142 · Pinyin build 68 · macOS 15+ on Apple Silicon
+
+- **Stage 1 L1 association engine (`MmapNgramStore`):** Ships a read-only POSIX `mmap` compressed 2-gram / 3-gram binary (`LHAN` v1, `Resources/InputMethod/Lexicon/associations.ngram.bin`, `1.80 MB`, CRC32-verified) with sub-millisecond lookup and PMI/LLR filtering, demoting legacy `pinyin_simp` prefix slicing to fallback only.
+- **Offline association toolchain & benchmark:** Adds `scripts/association/{build_ngram_corpus.py, compile_ngram_bin.py, eval_associations.py}` and a 51-case benchmark fixture (`Tests/Fixtures/association_eval.jsonl`), hitting `MRR@3 0.973`, `Recall@5 1.000`, `0` bad-case regressions, `100%` negative suppression, and `P95 0.325 ms`.
+- **Cross-modal anti-pollution personal memory:** Adds `SemanticSourceCleaner` upfront filtering for dictation/LLM output, dual-source confirmation (typed + dictated), impression/skip decay across persisted and bundled candidates, backward-compatible `transitions.v1.json` metadata (`shown`, `skipped`, `appBuckets`), and pure in-memory session working memory separated from 90-day disk history.
+- **Dynamic `0 / 3 / 9` confidence gating (`ConfidenceGate`):** Uses temperature-scaled softmax entropy, top-1/top-2 margin, and sentence-ending particle rules so low-confidence contexts stay silent instead of forcing weak guesses.
+- **App-scene bucketing & IDE bilingual associations (`AppSceneBucket`):** Routes associations by `bundleIdentifier` (`ideTerminal`, `messaging`, `document`, `general`) and enables Chinese→English technical associations in Cursor, VS Code, Xcode, and terminal apps (on by default, toggleable in Settings, localized in `zh-Hans`, `en`, and `ja`).
+- **Dictation & audio stability since 0.9.1:** Stabilizes ASR engine switching, audio device binding, WhisperKit CoreML loading, and HUD model badge reporting (builds 137–141).
+
 ## Linghan / 灵翰 0.9.1
 
 Dictation build 129 · Pinyin build 61 · macOS 15+ on Apple Silicon

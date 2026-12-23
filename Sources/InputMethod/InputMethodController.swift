@@ -56,7 +56,11 @@ final class InputMethodController: IMKInputController {
     private lazy var privateRanker = CandidateRankerFactory.make(persistLearning: false)
     private let vocabulary = PersonalVocabulary.shared
     private var previousChoice = ""
+    private var previousCommittedWord = ""
     private var previousChoiceAt: Date = .distantPast
+    private var lastAssociationTrigger = ""
+    private var lastAssociationCandidates: [String] = []
+    private var lastAssociationBundleID: String?
     private var lastVote: (row: RimeCandidate, context: PredictionContext, previous: String)?
     private var forcingCommit = false
     private var bridgeTimer: Timer?
@@ -95,6 +99,7 @@ final class InputMethodController: IMKInputController {
         PinyinLexicon.shared.ensureLoaded()
         ExternalLexicon.shared.ensureLoaded()
         AssociationPredictor.shared.ensureLoaded()
+        MmapNgramStore.shared.ensureLoaded()
     }
 
     deinit {
@@ -471,7 +476,7 @@ final class InputMethodController: IMKInputController {
                         return commitAssociation(at: absolute, client: sender)
                     }
                 }
-                dismissAssociations()
+                dismissAssociations(recordSkip: true)
             }
         }
 
@@ -590,9 +595,11 @@ final class InputMethodController: IMKInputController {
             return (0x3400...0x9fff).contains(value)
         }
         if isCleanHan {
+            previousCommittedWord = (previousChoice == text) ? previousCommittedWord : previousChoice
             previousChoice = text
             previousChoiceAt = Date()
         } else {
+            previousCommittedWord = ""
             previousChoice = ""
         }
     }
@@ -893,9 +900,25 @@ final class InputMethodController: IMKInputController {
         hideCandidates()
     }
 
-    private func dismissAssociations() {
+    private func dismissAssociations(recordSkip: Bool = false) {
         guard showingAssociations else { return }
+        if recordSkip,
+           !forcingCommit,
+           !IsSecureEventInputEnabled(),
+           vocabulary.enabled,
+           !lastAssociationTrigger.isEmpty,
+           !lastAssociationCandidates.isEmpty {
+            vocabulary.recordAssociationImpressions(
+                after: lastAssociationTrigger,
+                shown: lastAssociationCandidates,
+                chosen: nil,
+                bundleIdentifier: lastAssociationBundleID
+            )
+        }
         showingAssociations = false
+        lastAssociationTrigger = ""
+        lastAssociationCandidates = []
+        lastAssociationBundleID = nil
         displayed = []
         highlight = 0
         pageStart = 0
@@ -915,17 +938,25 @@ final class InputMethodController: IMKInputController {
             preceding: priorDocumentContext,
             session: sessionContext
         )
+        let bundleID = (sender as? IMKTextInput)?.bundleIdentifier()
+        let prevWord = (previousCommittedWord == committed) ? "" : previousCommittedWord
         let suggestions = AssociationPredictor.shared.predict(
             after: committed,
             context: fullContext,
+            previousWord: prevWord,
+            bundleIdentifier: bundleID,
             lexicon: .shared,
-            vocabulary: vocabulary
+            vocabulary: vocabulary,
+            ngramStore: .shared
         )
         guard !suggestions.isEmpty else {
             dismissAssociations()
             return
         }
         showingAssociations = true
+        lastAssociationTrigger = committed
+        lastAssociationCandidates = suggestions.map(\.text)
+        lastAssociationBundleID = bundleID
         displayed = suggestions
         highlight = -1
         pageStart = 0
@@ -939,10 +970,23 @@ final class InputMethodController: IMKInputController {
         let candidate = displayed[index]
         let priorDocContext = documentContext
         let previous = activePreviousChoice(matching: sessionContext)
+        let bundleID = (sender as? IMKTextInput)?.bundleIdentifier()
+        let shownSnapshot = lastAssociationCandidates
+        let triggerSnapshot = lastAssociationTrigger
+        let bundleSnapshot = lastAssociationBundleID
         dismissAssociations()
         insertCommitted(candidate.text, client: sender)
         if !forcingCommit, !IsSecureEventInputEnabled(), vocabulary.enabled, sender is IMKTextInput {
-            vocabulary.acceptAssociation(candidate.text, after: previous)
+            if !triggerSnapshot.isEmpty, !shownSnapshot.isEmpty {
+                vocabulary.recordAssociationImpressions(
+                    after: triggerSnapshot,
+                    shown: shownSnapshot,
+                    chosen: candidate.text,
+                    bundleIdentifier: bundleSnapshot
+                )
+            }
+            vocabulary.acceptAssociation(candidate.text, after: previous, bundleIdentifier: bundleID)
+            vocabulary.recordSessionToken(candidate.text, bundleIdentifier: bundleID)
             lastVote = (candidate, PredictionContext(preedit: "", candidates: []), previous)
             recordPreviousChoice(candidate.text)
         }
@@ -1064,8 +1108,10 @@ final class InputMethodController: IMKInputController {
         func accepted() {
             guard !forcingCommit, !IsSecureEventInputEnabled(), vocabulary.enabled,
                   sender is IMKTextInput else { return }
+            let bundleID = (sender as? IMKTextInput)?.bundleIdentifier()
             ranker.record(candidate, context: vote)
-            vocabulary.accept(candidate.text, code: pending, previous: previous)
+            vocabulary.accept(candidate.text, code: pending, previous: previous, bundleIdentifier: bundleID)
+            vocabulary.recordSessionToken(candidate.text, bundleIdentifier: bundleID)
             lastVote = (candidate, vote, previous)
             recordPreviousChoice(candidate.text)
         }

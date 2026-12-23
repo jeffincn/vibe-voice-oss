@@ -23,15 +23,39 @@ public final class PersonalVocabulary: @unchecked Sendable {
     private var cachedTransitionInode: ino_t?
     private var transitionCache: [String: [Transition]] = [:]
 
+    // Pure in-memory short-term session working memory (never written to disk).
+    private struct SessionEntry {
+        let token: String
+        let bucket: AppSceneBucket
+        let timestamp: Date
+    }
+    private static let sessionCapacity = 64
+    private static let sessionTTL: TimeInterval = 5 * 60
+    private var sessionRing: [SessionEntry] = []
+    private var sessionSkipCounts: [String: Int] = [:]
+
     public struct TransitionHit: Equatable, Sendable {
         public let text: String
         public let strength: Double
         public let confirmed: Bool
+        public let isDualSource: Bool
+        public let skipped: Int
+        public let bucketBoost: Double
 
-        public init(text: String, strength: Double, confirmed: Bool) {
+        public init(
+            text: String,
+            strength: Double,
+            confirmed: Bool,
+            isDualSource: Bool = false,
+            skipped: Int = 0,
+            bucketBoost: Double = 0
+        ) {
             self.text = text
             self.strength = strength
             self.confirmed = confirmed
+            self.isDualSource = isDualSource
+            self.skipped = skipped
+            self.bucketBoost = bucketBoost
         }
     }
 
@@ -71,21 +95,86 @@ public final class PersonalVocabulary: @unchecked Sendable {
         var typed = 0
         var spoken = 0
         var picked = 0
+        var shown = 0
+        var skipped = 0
+        var appBuckets: [String: Int]? = nil
         var last: Date
 
-        var isConfirmed: Bool { picked >= 1 || (typed + spoken) >= 2 }
+        init(
+            from: String,
+            to: String,
+            typed: Int = 0,
+            spoken: Int = 0,
+            picked: Int = 0,
+            shown: Int = 0,
+            skipped: Int = 0,
+            appBuckets: [String: Int]? = nil,
+            last: Date
+        ) {
+            self.from = from
+            self.to = to
+            self.typed = typed
+            self.spoken = spoken
+            self.picked = picked
+            self.shown = shown
+            self.skipped = skipped
+            self.appBuckets = appBuckets
+            self.last = last
+        }
+
+        // Backward-compatible decoder for existing transitions.v1.json files.
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            from = try c.decode(String.self, forKey: .from)
+            to = try c.decode(String.self, forKey: .to)
+            typed = try c.decodeIfPresent(Int.self, forKey: .typed) ?? 0
+            spoken = try c.decodeIfPresent(Int.self, forKey: .spoken) ?? 0
+            picked = try c.decodeIfPresent(Int.self, forKey: .picked) ?? 0
+            shown = try c.decodeIfPresent(Int.self, forKey: .shown) ?? 0
+            skipped = try c.decodeIfPresent(Int.self, forKey: .skipped) ?? 0
+            appBuckets = try c.decodeIfPresent([String: Int].self, forKey: .appBuckets)
+            last = try c.decode(Date.self, forKey: .last)
+        }
+
+        var isDualSource: Bool {
+            (typed + picked) >= 1 && spoken >= 1
+        }
+
+        var isConfirmed: Bool {
+            if picked >= 1 || typed >= 2 || isDualSource {
+                return true
+            }
+            if spoken >= 3 {
+                return true
+            }
+            if spoken >= 2 && to.count >= 2 && !SemanticSourceCleaner.isStopword(to) {
+                return true
+            }
+            return false
+        }
 
         func strength(_ now: Date) -> Double {
             let raw = Double(typed) + Double(picked) * 1.5 + Double(spoken) * 0.85
+            let skipPenalty = 1.0 / (1.0 + 0.35 * Double(max(0, skipped - 1)))
             let age = max(0, now.timeIntervalSince(last))
-            return raw / (1 + age / (21 * 86_400))
+            return (raw * skipPenalty) / (1 + age / (21 * 86_400))
+        }
+
+        func bucketBoost(for bucket: AppSceneBucket) -> Double {
+            guard bucket != .general, let count = appBuckets?[bucket.rawValue], count > 0 else { return 0 }
+            return min(0.8, 0.25 * log2(1.0 + Double(count)))
         }
     }
 
-    private static func cleanHanWord(_ text: String) -> String? {
+    private static func cleanTargetToken(_ text: String, allowBilingual: Bool = true) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (1...4).contains(trimmed.count), trimmed.allSatisfy(isHan) else { return nil }
-        return trimmed
+        if (1...4).contains(trimmed.count), trimmed.allSatisfy(isHan) {
+            return trimmed
+        }
+        if allowBilingual, SemanticSourceCleaner.isSafeBilingualTarget(trimmed) {
+            return trimmed
+        }
+        return nil
     }
 
     private static func trailingHanWord(_ text: String) -> String? {
@@ -155,16 +244,16 @@ public final class PersonalVocabulary: @unchecked Sendable {
 
     /// Called on explicit selection (including inline selections), not on each
     /// keystroke. 'previous' comes from this session's last selection only.
-    public func accept(_ word: String, code: String, previous: String = "") {
+    public func accept(_ word: String, code: String, previous: String = "", bundleIdentifier: String? = nil) {
         observe(word, previous: previous, code: code, spoken: false, delivered: nil)
-        recordTypedTransition(word, after: previous, picked: false)
+        recordTypedTransition(word, after: previous, picked: false, bundleIdentifier: bundleIdentifier)
     }
 
     /// Explicitly selecting a post-commit association confirms and reinforces
     /// that transition habit immediately.
-    public func acceptAssociation(_ word: String, after previous: String) {
+    public func acceptAssociation(_ word: String, after previous: String, bundleIdentifier: String? = nil) {
         observe(word, previous: previous, code: "", spoken: false, delivered: nil)
-        recordTypedTransition(word, after: previous, picked: true)
+        recordTypedTransition(word, after: previous, picked: true, bundleIdentifier: bundleIdentifier)
     }
 
     /// Count ASR terms only if they survived post-processing and delivery.
@@ -173,12 +262,23 @@ public final class PersonalVocabulary: @unchecked Sendable {
         recordSpokenTransitions(transcript: transcript, delivered: delivered)
     }
 
-    private func recordTypedTransition(_ word: String, after previous: String, picked: Bool) {
+    private func recordTypedTransition(
+        _ word: String,
+        after previous: String,
+        picked: Bool,
+        bundleIdentifier: String? = nil
+    ) {
         guard enabled,
               let from = Self.trailingHanWord(previous),
-              let to = Self.cleanHanWord(word),
+              let to = Self.cleanTargetToken(word),
               from != to else { return }
+        let bucket = AppSceneBucket.classify(bundleIdentifier: bundleIdentifier)
         let generation = defaults?.string(forKey: "personalVocabulary.generation")
+        if picked {
+            cacheLock.withLock {
+                sessionSkipCounts.removeValue(forKey: Self.transitionKey(from, to))
+            }
+        }
         writer.async { [self] in
             guard enabled else { return }
             let now = Date()
@@ -189,6 +289,12 @@ public final class PersonalVocabulary: @unchecked Sendable {
                 item.typed = min(64, item.typed + 1)
                 if picked {
                     item.picked = min(64, item.picked + 1)
+                    item.skipped = 0
+                }
+                if bucket != .general {
+                    var buckets = item.appBuckets ?? [:]
+                    buckets[bucket.rawValue] = min(64, (buckets[bucket.rawValue] ?? 0) + 1)
+                    item.appBuckets = buckets
                 }
                 item.last = now
                 map[key] = item
@@ -201,37 +307,11 @@ public final class PersonalVocabulary: @unchecked Sendable {
         let generation = defaults?.string(forKey: "personalVocabulary.generation")
         writer.async { [self] in
             guard enabled else { return }
-            let text = String(delivered.prefix(4096))
-            let clauses = Self.hanClauses(in: text)
-            let tokenizer = NLTokenizer(unit: .word)
-            tokenizer.setLanguage(.simplifiedChinese)
-            var pairs: [(String, String)] = []
-            var seen = Set<String>()
-            for clause in clauses where clause.count >= 2 {
-                tokenizer.string = clause
-                var tokens: [String] = []
-                tokenizer.enumerateTokens(in: clause.startIndex..<clause.endIndex) { range, _ in
-                    let token = String(clause[range])
-                    if (1...4).contains(token.count), token.allSatisfy(Self.isHan) {
-                        tokens.append(token)
-                    } else if !tokens.isEmpty {
-                        tokens.append("")
-                    }
-                    return true
-                }
-                guard tokens.count >= 2 else { continue }
-                for index in 0..<(tokens.count - 1) {
-                    let from = tokens[index]
-                    let to = tokens[index + 1]
-                    guard !from.isEmpty, !to.isEmpty, from != to,
-                          transcript.contains(from), transcript.contains(to) else { continue }
-                    let key = Self.transitionKey(from, to)
-                    guard seen.insert(key).inserted else { continue }
-                    pairs.append((from, to))
-                    if pairs.count >= 128 { break }
-                }
-                if pairs.count >= 128 { break }
-            }
+            let pairs = SemanticSourceCleaner.extractTransitions(
+                transcript: transcript,
+                delivered: delivered,
+                allowBilingual: AssociationPreferences.isBilingualIDEEnabled(defaults: defaults)
+            )
             guard !pairs.isEmpty else { return }
             let now = Date()
             modifyTransitions { map in
@@ -244,6 +324,133 @@ public final class PersonalVocabulary: @unchecked Sendable {
                     map[key] = item
                 }
             }
+        }
+    }
+
+    /// Record impression/skip feedback for displayed associations. Only the top 3
+    /// unchosen suggestions are penalized on skip so rank 4–9 items never suffer
+    /// unfair negative bias.
+    public func recordAssociationImpressions(
+        after previous: String,
+        shown: [String],
+        chosen: String?,
+        bundleIdentifier: String? = nil
+    ) {
+        guard enabled,
+              let from = Self.trailingHanWord(previous),
+              !shown.isEmpty else { return }
+        let topShown = Array(shown.prefix(3))
+        let skippedWords = topShown.filter { $0 != chosen }
+        guard !skippedWords.isEmpty else { return }
+        let generation = defaults?.string(forKey: "personalVocabulary.generation")
+
+        cacheLock.withLock {
+            for word in skippedWords {
+                let key = Self.transitionKey(from, word)
+                sessionSkipCounts[key] = min(64, (sessionSkipCounts[key] ?? 0) + 1)
+            }
+            if let chosen {
+                sessionSkipCounts.removeValue(forKey: Self.transitionKey(from, chosen))
+            }
+        }
+
+        let bucket = AppSceneBucket.classify(bundleIdentifier: bundleIdentifier)
+        writer.async { [self] in
+            guard enabled else { return }
+            let now = Date()
+            modifyTransitions { map in
+                guard enabled, generation == defaults?.string(forKey: "personalVocabulary.generation") else { return }
+                for word in skippedWords {
+                    let key = Self.transitionKey(from, word)
+                    guard var item = map[key] else { continue }
+                    item.shown = min(256, item.shown + 1)
+                    item.skipped = min(64, item.skipped + 1)
+                    map[key] = item
+                }
+                if let chosen {
+                    let key = Self.transitionKey(from, chosen)
+                    if var item = map[key] {
+                        item.shown = min(256, item.shown + 1)
+                        item.skipped = 0
+                        if bucket != .general {
+                            var buckets = item.appBuckets ?? [:]
+                            buckets[bucket.rawValue] = min(64, (buckets[bucket.rawValue] ?? 0) + 1)
+                            item.appBuckets = buckets
+                        }
+                        item.last = now
+                        map[key] = item
+                    }
+                }
+            }
+        }
+    }
+
+    /// Current skip penalty count for `(previous -> candidate)`, combining
+    /// persisted transition skips and in-memory session skips for bundled items.
+    public func skipCount(after previous: String, candidate: String) -> Int {
+        guard enabled,
+              let from = Self.trailingHanWord(previous),
+              !candidate.isEmpty else { return 0 }
+        let key = Self.transitionKey(from, candidate)
+        return cacheLock.withLock {
+            refreshTransitionCacheLocked()
+            let memSkips = sessionSkipCounts[key] ?? 0
+            let persistedSkips = transitionCache[from]?.first(where: { $0.to == candidate })?.skipped ?? 0
+            return max(memSkips, persistedSkips)
+        }
+    }
+
+    /// Record a committed token in short-term in-memory session working memory
+    /// (5-minute sliding window, max 64 tokens, never persisted to disk).
+    public func recordSessionToken(_ token: String, bundleIdentifier: String? = nil) {
+        guard enabled else { return }
+        guard let clean = Self.cleanTargetToken(token) else { return }
+        let bucket = AppSceneBucket.classify(bundleIdentifier: bundleIdentifier)
+        let now = Date()
+        cacheLock.withLock {
+            sessionRing.removeAll { now.timeIntervalSince($0.timestamp) > Self.sessionTTL }
+            sessionRing.append(SessionEntry(token: clean, bucket: bucket, timestamp: now))
+            if sessionRing.count > Self.sessionCapacity {
+                sessionRing.removeFirst(sessionRing.count - Self.sessionCapacity)
+            }
+        }
+    }
+
+    /// Query short-term session transitions (both 2-gram and 3-gram) from the
+    /// in-memory ring buffer.
+    public func sessionTransitions(
+        after w1: String,
+        previousWord w2: String = "",
+        limit: Int = 8
+    ) -> [(text: String, strength: Double, isTrigram: Bool)] {
+        guard enabled, !w1.isEmpty, limit > 0 else { return [] }
+        let now = Date()
+        return cacheLock.withLock {
+            let active = sessionRing.filter { now.timeIntervalSince($0.timestamp) <= Self.sessionTTL }
+            guard active.count >= 2 else { return [] }
+            var best: [String: (strength: Double, isTrigram: Bool)] = [:]
+            for i in 0..<(active.count - 1) where active[i].token == w1 {
+                let next = active[i + 1].token
+                guard next != w1 else { continue }
+                let age = max(0, now.timeIntervalSince(active[i + 1].timestamp))
+                let recency = 1.0 / (1.0 + age / 90.0)
+                let isTri = !w2.isEmpty && i > 0 && active[i - 1].token == w2
+                let score = recency * (isTri ? 2.2 : 1.0)
+                if let existing = best[next] {
+                    best[next] = (existing.strength + score, existing.isTrigram || isTri)
+                } else {
+                    best[next] = (score, isTri)
+                }
+            }
+            return best
+                .map { (text: $0.key, strength: $0.value.strength, isTrigram: $0.value.isTrigram) }
+                .sorted { lhs, rhs in
+                    if lhs.isTrigram != rhs.isTrigram { return lhs.isTrigram }
+                    if lhs.strength != rhs.strength { return lhs.strength > rhs.strength }
+                    return lhs.text < rhs.text
+                }
+                .prefix(limit)
+                .map { $0 }
         }
     }
 
@@ -318,7 +525,7 @@ public final class PersonalVocabulary: @unchecked Sendable {
                     terms[key] = term.typed + term.spoken == 0 ? nil : term
                 }
             }
-            if let from = Self.trailingHanWord(previous), let to = Self.cleanHanWord(word) {
+            if let from = Self.trailingHanWord(previous), let to = Self.cleanTargetToken(word) {
                 let key = Self.transitionKey(from, to)
                 modifyTransitions { map in
                     guard var item = map[key] else { return }
@@ -356,7 +563,11 @@ public final class PersonalVocabulary: @unchecked Sendable {
     }
 
     /// Learned bigram transitions following `previous`, confirmed habits first.
-    public func transitions(after previous: String, limit: Int = 12) -> [TransitionHit] {
+    public func transitions(
+        after previous: String,
+        bucket: AppSceneBucket = .general,
+        limit: Int = 12
+    ) -> [TransitionHit] {
         guard enabled, !previous.isEmpty, limit > 0 else { return [] }
         let now = Date()
         let items = cacheLock.withLock { () -> [Transition] in
@@ -366,10 +577,21 @@ public final class PersonalVocabulary: @unchecked Sendable {
             }
         }
         return items
-            .map { TransitionHit(text: $0.to, strength: $0.strength(now), confirmed: $0.isConfirmed) }
+            .map {
+                TransitionHit(
+                    text: $0.to,
+                    strength: $0.strength(now),
+                    confirmed: $0.isConfirmed,
+                    isDualSource: $0.isDualSource,
+                    skipped: $0.skipped,
+                    bucketBoost: $0.bucketBoost(for: bucket)
+                )
+            }
             .sorted { lhs, rhs in
                 if lhs.confirmed != rhs.confirmed { return lhs.confirmed }
-                if lhs.strength != rhs.strength { return lhs.strength > rhs.strength }
+                let ls = lhs.strength + lhs.bucketBoost
+                let rs = rhs.strength + rhs.bucketBoost
+                if ls != rs { return ls > rs }
                 return lhs.text < rhs.text
             }
             .prefix(limit)
@@ -537,9 +759,10 @@ public final class PersonalVocabulary: @unchecked Sendable {
         guard let data = try? Data(contentsOf: transitionsFile),
               let rows = try? JSONDecoder().decode([Transition].self, from: data) else { return [] }
         return rows.prefix(Self.transitionCapacity).filter {
-            (1...4).contains($0.from.count) && (1...4).contains($0.to.count)
+            (1...4).contains($0.from.count)
+                && $0.from.allSatisfy(Self.isHan)
                 && $0.from != $0.to
-                && $0.from.allSatisfy(Self.isHan) && $0.to.allSatisfy(Self.isHan)
+                && Self.cleanTargetToken($0.to) != nil
                 && (0...64).contains($0.typed) && (0...64).contains($0.spoken) && (0...64).contains($0.picked)
         }
     }
@@ -635,6 +858,8 @@ public final class PersonalVocabulary: @unchecked Sendable {
                 cachedInode = nil
                 transitionCache = [:]
                 cachedTransitionInode = nil
+                sessionRing = []
+                sessionSkipCounts = [:]
             }
             return termsOK && transitionsOK
         }

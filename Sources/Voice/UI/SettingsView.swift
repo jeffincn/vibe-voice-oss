@@ -61,6 +61,7 @@ private struct SettingsForm: View {
     @State private var outputDeviceName = AudioInputDevices.defaultOutputName()
     @State private var projectVocabularyMessage: String?
     @State private var personalLearning = PersonalVocabulary.shared.enabled
+    @State private var bilingualIDEAssociations = AssociationPreferences.isBilingualIDEEnabled()
     @State private var confirmClear = false
     @State private var clearMessage: String?
 
@@ -294,6 +295,12 @@ private struct SettingsForm: View {
                     PersonalVocabulary.shared.enabled = enabled
                 }
             caption(L10n.t(.personalLearningCaption))
+            Toggle(L10n.t(.bilingualIDEAssociations), isOn: $bilingualIDEAssociations)
+                .toggleStyle(.switch)
+                .onChange(of: bilingualIDEAssociations) { _, enabled in
+                    AssociationPreferences.setBilingualIDEEnabled(enabled)
+                }
+            caption(L10n.t(.bilingualIDEAssociationsCaption))
             Button(L10n.t(.clearPersonal)) { confirmClear = true }
                 .buttonStyle(.bordered)
                 .alert(L10n.t(.clearPersonal), isPresented: $confirmClear) {

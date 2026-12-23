@@ -3,18 +3,26 @@ import NaturalLanguage
 
 /// Post-commit next-word association predictor (联想词).
 ///
-/// Combines local, offline sources with calibrated habit & frequency scoring:
-/// - Confirmed user transition habits (`PersonalVocabulary.transitions`)
-/// - Unconfirmed 1-time transitions (tie-break nudge only; never propose noise)
+/// Stage 1 L1 architecture:
+/// - Read-only `mmap` compressed 2-gram / 3-gram store (`MmapNgramStore`)
+/// - Confirmed user transition habits with dual-source confirmation & skip decay
+/// - Short-term in-memory session working memory (separated from 90-day disk habits)
 /// - Confirmed user compound continuations (`PersonalVocabulary.continuations`)
-/// - User override and curated `associations.tsv` tables
-/// - Filtered `PinyinLexicon` multi-character compound continuations
+/// - User override and curated `associations.tsv` anchors
+/// - Demoted `PinyinLexicon` prefix continuations (fallback only)
 /// - In-document / session co-occurrence
-/// - User unigram habit strength and corpus word-frequency tie-breakers
+/// - Dynamic 0 / 3 / 9 confidence gating (`ConfidenceGate`)
 public final class AssociationPredictor: @unchecked Sendable {
     public static let shared = AssociationPredictor()
     public static let candidateSource = "association"
-    private static let qualityFloor: Double = 2.65
+    private static let qualityFloor: Double = ConfidenceGate.defaultQualityFloor
+
+    public struct PredictionDiagnostics: Sendable {
+        public let candidates: [RimeCandidate]
+        public let gateDecision: ConfidenceGate.Decision
+        public let latencyMs: Double
+        public let sceneBucket: AppSceneBucket
+    }
 
     private let lock = NSLock()
     private var bundledTable: [String: [String]] = [:]
@@ -117,9 +125,12 @@ public final class AssociationPredictor: @unchecked Sendable {
 
     private enum SourceKind: Hashable {
         case userTransition
+        case sessionMemory
         case userCompound
         case userTable
         case bundledTable
+        case ngramTrigram
+        case ngramBigram
         case lexicon
         case document
     }
@@ -128,51 +139,132 @@ public final class AssociationPredictor: @unchecked Sendable {
         var bestSourceScore: Double = -Double.infinity
         var sources: Set<SourceKind> = []
         var hasSingleObservationNudge = false
+        var isConfirmedPersonal = false
+        var isCurated = false
+        var isBilingual = false
 
-        mutating func propose(score: Double, source: SourceKind) {
+        mutating func propose(
+            score: Double,
+            source: SourceKind,
+            isConfirmedPersonal: Bool = false,
+            isCurated: Bool = false,
+            isBilingual: Bool = false
+        ) {
             if score > bestSourceScore {
                 bestSourceScore = score
             }
             sources.insert(source)
+            if isConfirmedPersonal { self.isConfirmedPersonal = true }
+            if isCurated { self.isCurated = true }
+            if isBilingual { self.isBilingual = true }
         }
     }
 
     public func predict(
         after committed: String,
         context: String = "",
+        previousWord: String = "",
+        bundleIdentifier: String? = nil,
         lexicon: PinyinLexicon = .shared,
         vocabulary: PersonalVocabulary = .shared,
-        limit: Int = 9
+        ngramStore: MmapNgramStore = .shared,
+        limit: Int = 9,
+        applyConfidenceGate: Bool = true
     ) -> [RimeCandidate] {
+        predictWithDiagnostics(
+            after: committed,
+            context: context,
+            previousWord: previousWord,
+            bundleIdentifier: bundleIdentifier,
+            lexicon: lexicon,
+            vocabulary: vocabulary,
+            ngramStore: ngramStore,
+            limit: limit,
+            applyConfidenceGate: applyConfidenceGate
+        ).candidates
+    }
+
+    public func predictWithDiagnostics(
+        after committed: String,
+        context: String = "",
+        previousWord: String = "",
+        bundleIdentifier: String? = nil,
+        lexicon: PinyinLexicon = .shared,
+        vocabulary: PersonalVocabulary = .shared,
+        ngramStore: MmapNgramStore = .shared,
+        limit: Int = 9,
+        applyConfidenceGate: Bool = true
+    ) -> PredictionDiagnostics {
+        let start = CFAbsoluteTimeGetCurrent()
+        let scene = AppSceneBucket.classify(bundleIdentifier: bundleIdentifier)
+        let allowBilingual = (scene == .ideTerminal && AssociationPreferences.isBilingualIDEEnabled())
+
+        func finish(_ candidates: [RimeCandidate], _ decision: ConfidenceGate.Decision) -> PredictionDiagnostics {
+            let ms = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+            return PredictionDiagnostics(
+                candidates: candidates,
+                gateDecision: decision,
+                latencyMs: ms,
+                sceneBucket: scene
+            )
+        }
+
         guard limit > 0, !committed.isEmpty, let last = committed.last, Self.isHan(last) else {
-            return []
+            return finish([], ConfidenceGate.Decision(selectedCount: 0, entropy: 1.0, margin: 0.0))
         }
         let hanTail = Self.trailingHanRun(of: committed)
-        guard !hanTail.isEmpty else { return [] }
+        guard !hanTail.isEmpty else {
+            return finish([], ConfidenceGate.Decision(selectedCount: 0, entropy: 1.0, margin: 0.0))
+        }
 
+        let prevHan = Self.trailingHanRun(of: previousWord)
         let keys = Self.lookupKeys(for: hanTail)
         var candidates: [String: CandidateAccumulator] = [:]
         var nudgeWords = Set<String>()
 
-        func propose(_ text: String, score: Double, source: SourceKind) {
+        func propose(
+            _ text: String,
+            score: Double,
+            source: SourceKind,
+            isConfirmedPersonal: Bool = false,
+            isCurated: Bool = false,
+            isBilingual: Bool = false
+        ) {
             guard !text.isEmpty, text != hanTail else { return }
+            if isBilingual && !allowBilingual { return }
             var acc = candidates[text] ?? CandidateAccumulator()
-            acc.propose(score: score, source: source)
+            acc.propose(
+                score: score,
+                source: source,
+                isConfirmedPersonal: isConfirmedPersonal,
+                isCurated: isCurated,
+                isBilingual: isBilingual
+            )
             candidates[text] = acc
         }
 
-        // Source 1: User transition habits (exact key + 2-char suffix for 3+ char commits).
+        // Source 1: User long-term transitions & short-term session working memory.
         if vocabulary.enabled {
             var transitionKeys: [(key: String, penalty: Double)] = [(hanTail, 0)]
             if hanTail.count >= 3 {
                 transitionKeys.append((String(hanTail.suffix(2)), 0.8))
             }
             for (key, penalty) in transitionKeys {
-                for hit in vocabulary.transitions(after: key, limit: 12) {
+                for hit in vocabulary.transitions(after: key, bucket: scene, limit: 12) {
                     guard !hit.text.isEmpty, hit.text != hanTail else { continue }
+                    let isEn = !hit.text.allSatisfy(Self.isHan)
+                    if isEn && !allowBilingual { continue }
                     if hit.confirmed {
-                        let score = 4.5 + min(5.5, 2.2 * log2(1.0 + hit.strength)) - penalty
-                        propose(hit.text, score: score, source: .userTransition)
+                        var score = 4.5 + min(5.5, 2.2 * log2(1.0 + hit.strength)) - penalty
+                        if hit.isDualSource { score += 0.6 }
+                        score += hit.bucketBoost
+                        propose(
+                            hit.text,
+                            score: score,
+                            source: .userTransition,
+                            isConfirmedPersonal: true,
+                            isBilingual: isEn
+                        )
                     } else {
                         // A single accidental sequence never proposes a new candidate on its own.
                         nudgeWords.insert(hit.text)
@@ -180,14 +272,84 @@ public final class AssociationPredictor: @unchecked Sendable {
                 }
             }
 
-            // Source 2: Confirmed user compounds (already filtered to strength >= 1.5).
+            // Short-term session working memory (in-memory only, 5-min window).
+            for sHit in vocabulary.sessionTransitions(after: hanTail, previousWord: prevHan, limit: 8) {
+                let isEn = !sHit.text.allSatisfy(Self.isHan)
+                if isEn && !allowBilingual { continue }
+                if sHit.isTrigram || sHit.strength >= 1.35 {
+                    let score = 3.8 + min(2.8, 1.1 * sHit.strength) + (sHit.isTrigram ? 0.9 : 0.0)
+                    propose(
+                        sHit.text,
+                        score: score,
+                        source: .sessionMemory,
+                        isConfirmedPersonal: sHit.isTrigram,
+                        isBilingual: isEn
+                    )
+                }
+            }
+
+            // Confirmed user compounds (already filtered to strength >= 1.5).
             for item in vocabulary.continuations(afterCommitted: hanTail, context: context, limit: 6) {
                 let score = 4.2 + min(4.5, 2.0 * log2(item.strength))
-                propose(item.text, score: score, source: .userCompound)
+                propose(item.text, score: score, source: .userCompound, isConfirmedPersonal: true)
             }
         }
 
-        // Sources 3 & 4: User override & curated associations.tsv.
+        // Source 2: Compressed mmap 2-gram & 3-gram N-gram store (L1 primary recall).
+        var isSentenceEndingTrigger = SemanticSourceCleaner.isSentenceEndingParticle(hanTail)
+        if ngramStore.isReady {
+            if let info = ngramStore.wordInfo(for: hanTail), info.isSentenceEnding {
+                isSentenceEndingTrigger = true
+            }
+            if !prevHan.isEmpty {
+                for (rank, hit) in ngramStore.trigramCandidates(after: prevHan, hanTail, limit: 12).enumerated() {
+                    guard !hit.isEnglishOrMixed || allowBilingual else { continue }
+                    // Trigram context strongly beats bare bigram for polysemous triggers.
+                    var score = 6.2 + 0.55 * max(-3.5, hit.logProb) + 0.14 * max(0.0, hit.pmi) - 0.12 * Double(rank)
+                    if hit.domain == scene && scene != .general {
+                        score += 1.0
+                    }
+                    if hit.isFunctionWord && hit.pmi < 1.5 {
+                        score -= 1.4
+                    }
+                    propose(
+                        hit.text,
+                        score: score,
+                        source: .ngramTrigram,
+                        isCurated: hit.isCuratedOverride,
+                        isBilingual: hit.isEnglishOrMixed
+                    )
+                }
+            }
+            for key in keys {
+                let isExact = (key == hanTail)
+                for (rank, hit) in ngramStore.bigramCandidates(after: key, limit: 24).enumerated() {
+                    guard !hit.isEnglishOrMixed || allowBilingual else { continue }
+                    var score = (isExact ? 4.8 : 3.5)
+                        + 0.65 * max(-4.0, hit.logProb)
+                        + 0.14 * max(-1.0, hit.pmi)
+                        - 0.08 * Double(rank)
+                    if hit.isCuratedOverride {
+                        score += 0.55
+                    }
+                    if hit.domain == scene && scene != .general {
+                        score += 1.25
+                    }
+                    if hit.isFunctionWord && hit.pmi < 1.5 {
+                        score -= 1.4
+                    }
+                    propose(
+                        hit.text,
+                        score: score,
+                        source: .ngramBigram,
+                        isCurated: hit.isCuratedOverride,
+                        isBilingual: hit.isEnglishOrMixed
+                    )
+                }
+            }
+        }
+
+        // Sources 3 & 4: User override & curated associations.tsv anchors.
         lock.lock()
         let userSnap = userTable
         let bundledSnap = bundledTable
@@ -198,24 +360,26 @@ public final class AssociationPredictor: @unchecked Sendable {
             if let list = userSnap[key] {
                 let base = isExact ? 7.5 : 6.0
                 for (rank, word) in list.enumerated() {
-                    propose(word, score: base - 0.25 * Double(rank), source: .userTable)
+                    propose(word, score: base - 0.25 * Double(rank), source: .userTable, isCurated: true)
                 }
             }
             if let list = bundledSnap[key] {
                 let base = isExact ? 5.2 : 3.9
                 for (rank, word) in list.enumerated() {
-                    propose(word, score: base - 0.22 * Double(rank), source: .bundledTable)
+                    propose(word, score: base - 0.22 * Double(rank), source: .bundledTable, isCurated: true)
                 }
             }
         }
 
-        // Source 5: Filtered PinyinLexicon continuations with conditional ratio bonus.
-        if lexicon.isReady {
+        // Source 5: Demoted PinyinLexicon prefix continuations (fallback only:
+        // when mmap N-gram store isn't ready, for 1-char completion, or when recall is sparse).
+        let useLexiconFallback = !ngramStore.isReady || hanTail.count == 1 || candidates.count < 4
+        if useLexiconFallback, lexicon.isReady {
             for key in keys {
                 let isExact = (key == hanTail)
                 let prefixWeight = lexicon.wordWeight(for: key)
                 for entry in lexicon.continuations(forPrefix: key, limit: 12) {
-                    var score = 1.4 + 0.45 * log10(Double(max(entry.weight, 1)))
+                    var score = (ngramStore.isReady ? 1.15 : 1.4) + 0.45 * log10(Double(max(entry.weight, 1)))
                     if prefixWeight > 0 {
                         let ratio = min(1.0, Double(entry.weight) / Double(prefixWeight))
                         score += min(1.6, 1.8 * sqrt(ratio))
@@ -245,13 +409,13 @@ public final class AssociationPredictor: @unchecked Sendable {
             candidates[word]?.hasSingleObservationNudge = true
         }
 
-        // Compute final calibrated score and apply quality floor.
-        var scored: [(text: String, score: Double)] = []
+        // Compute calibrated score, apply global skip decay, and keep items above floor.
+        var scored: [(text: String, score: Double, isConfirmedPersonal: Bool, isCurated: Bool)] = []
         scored.reserveCapacity(candidates.count)
         for (text, acc) in candidates where !acc.sources.isEmpty && acc.bestSourceScore.isFinite {
             var total = acc.bestSourceScore
             if acc.sources.count >= 2 {
-                total += 0.55 * Double(min(acc.sources.count - 1, 2))
+                total += 0.50 * Double(min(acc.sources.count - 1, 2))
             }
             if acc.hasSingleObservationNudge {
                 total += 0.8
@@ -261,6 +425,10 @@ public final class AssociationPredictor: @unchecked Sendable {
                 if ws > 0 {
                     total += min(2.2, 0.75 * log2(1.0 + ws))
                 }
+                let skips = vocabulary.skipCount(after: hanTail, candidate: text)
+                if skips > 0 {
+                    total -= min(3.2, 0.75 * Double(skips))
+                }
             }
             if lexicon.isReady {
                 let ww = lexicon.wordWeight(for: text)
@@ -269,15 +437,46 @@ public final class AssociationPredictor: @unchecked Sendable {
                 }
             }
             guard total >= Self.qualityFloor else { continue }
-            scored.append((text: text, score: total))
+            scored.append((
+                text: text,
+                score: total,
+                isConfirmedPersonal: acc.isConfirmedPersonal,
+                isCurated: acc.isCurated
+            ))
         }
 
-        return scored
-            .sorted { lhs, rhs in
-                if lhs.score != rhs.score { return lhs.score > rhs.score }
-                return lhs.text < rhs.text
+        scored.sort { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            return lhs.text < rhs.text
+        }
+
+        let decision: ConfidenceGate.Decision
+        if applyConfidenceGate {
+            let gateItems = scored.map {
+                ConfidenceGate.ScoredItem(
+                    text: $0.text,
+                    score: $0.score,
+                    isConfirmedPersonal: $0.isConfirmedPersonal,
+                    isCurated: $0.isCurated
+                )
             }
-            .prefix(limit)
+            decision = ConfidenceGate.evaluate(
+                candidates: gateItems,
+                trigger: hanTail,
+                isSentenceEndingTrigger: isSentenceEndingTrigger,
+                maxLimit: limit,
+                qualityFloor: Self.qualityFloor
+            )
+        } else {
+            decision = ConfidenceGate.Decision(
+                selectedCount: min(scored.count, limit),
+                entropy: 0.0,
+                margin: 0.0
+            )
+        }
+
+        let selected = scored
+            .prefix(decision.selectedCount)
             .map { item in
                 RimeCandidate(
                     text: item.text,
@@ -287,6 +486,7 @@ public final class AssociationPredictor: @unchecked Sendable {
                     source: Self.candidateSource
                 )
             }
+        return finish(selected, decision)
     }
 
     private static func isHan(_ c: Character) -> Bool {

@@ -247,4 +247,110 @@ struct AssociationPredictorTests {
         let longer = predictor.predict(after: "继续攀登", lexicon: emptyLexicon, vocabulary: vocab)
         #expect(longer.contains { $0.text == "高峰" })
     }
+
+    @Test func dualSourceConfirmationSkipDecayAndSessionMemory() throws {
+        let predictor = loadBundledPredictor()
+        let ngram = MmapNgramStore()
+        #expect(ngram.loadSynchronously(from: Self.repoRoot().appendingPathComponent("Resources/InputMethod/Lexicon/associations.ngram.bin")))
+        let (vocab, cleanup) = try makeIsolatedVocabulary()
+        defer { cleanup() }
+        let emptyLexicon = PinyinLexicon()
+
+        // 1 typed + 1 spoken = dual-source confirmed immediately.
+        vocab.accept("雪山", code: "xueshan", previous: "攀登")
+        vocab.hear("我们准备攀登雪山", delivered: "我们准备攀登雪山")
+        vocab.flush()
+        let hits = vocab.transitions(after: "攀登")
+        let xueShan = try #require(hits.first { $0.text == "雪山" })
+        #expect(xueShan.confirmed)
+        #expect(xueShan.isDualSource)
+        #expect(predictor.predict(after: "攀登", lexicon: emptyLexicon, vocabulary: vocab, ngramStore: ngram).first?.text == "雪山")
+
+        // Repeatedly skipping a displayed suggestion demotes it.
+        for _ in 0..<5 {
+            vocab.recordAssociationImpressions(after: "攀登", shown: ["雪山", "高峰", "山峰"], chosen: nil)
+        }
+        vocab.flush()
+        #expect(predictor.predict(after: "攀登", lexicon: emptyLexicon, vocabulary: vocab, ngramStore: ngram).first?.text != "雪山")
+
+        // Short-term session working memory boosts trigram flow without persisting to disk.
+        vocab.recordSessionToken("户外", bundleIdentifier: "com.apple.Notes")
+        vocab.recordSessionToken("攀登", bundleIdentifier: "com.apple.Notes")
+        vocab.recordSessionToken("梅里", bundleIdentifier: "com.apple.Notes")
+        let trigramRes = predictor.predict(
+            after: "攀登",
+            previousWord: "户外",
+            bundleIdentifier: "com.apple.Notes",
+            lexicon: emptyLexicon,
+            vocabulary: vocab,
+            ngramStore: ngram
+        )
+        #expect(trigramRes.contains { $0.text == "梅里" })
+    }
+
+    @Test func bilingualIDEAssociationsRespectBundleBucketAndToggle() throws {
+        let predictor = loadBundledPredictor()
+        let ngram = MmapNgramStore()
+        #expect(ngram.loadSynchronously(from: Self.repoRoot().appendingPathComponent("Resources/InputMethod/Lexicon/associations.ngram.bin")))
+        let (vocab, cleanup) = try makeIsolatedVocabulary()
+        defer { cleanup() }
+        let emptyLexicon = PinyinLexicon()
+
+        AssociationPreferences.setBilingualIDEEnabled(true)
+        let ideHits = predictor.predict(
+            after: "优化",
+            bundleIdentifier: "com.todesktop.230313mzl4w4u92",
+            lexicon: emptyLexicon,
+            vocabulary: vocab,
+            ngramStore: ngram
+        )
+        #expect(ideHits.contains { $0.text == "latency" })
+
+        let imHits = predictor.predict(
+            after: "优化",
+            bundleIdentifier: "com.tencent.xinWeChat",
+            lexicon: emptyLexicon,
+            vocabulary: vocab,
+            ngramStore: ngram
+        )
+        #expect(!imHits.contains { $0.text == "latency" })
+
+        // Toggle off suppresses English tech suggestions even in Cursor.
+        AssociationPreferences.setBilingualIDEEnabled(false)
+        defer { AssociationPreferences.setBilingualIDEEnabled(true) }
+        let disabledHits = predictor.predict(
+            after: "优化",
+            bundleIdentifier: "com.todesktop.230313mzl4w4u92",
+            lexicon: emptyLexicon,
+            vocabulary: vocab,
+            ngramStore: ngram
+        )
+        #expect(!disabledHits.contains { $0.text == "latency" })
+    }
+
+    @Test func legacyTransitionsV1JsonDecodesCleanly() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let suite = "linghan.legacy.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        // Write legacy v1 schema without shown/skipped/appBuckets fields.
+        let legacyJSON = """
+        [{"from":"攀登","to":"雪山","typed":2,"spoken":0,"picked":0,"last":\(Date().timeIntervalSinceReferenceDate)}]
+        """
+        try legacyJSON.write(
+            to: directory.appendingPathComponent("transitions.v1.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let vocab = PersonalVocabulary(directory: directory, defaults: defaults)
+        let hits = vocab.transitions(after: "攀登")
+        #expect(hits.first?.text == "雪山")
+        #expect(hits.first?.confirmed == true)
+        #expect(hits.first?.skipped == 0)
+    }
 }

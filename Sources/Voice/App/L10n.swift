@@ -185,6 +185,8 @@ enum L10n {
         case fuzzyPinyinCaption
         case personalLearning
         case personalLearningCaption
+        case bilingualIDEAssociations
+        case bilingualIDEAssociationsCaption
         case clearPersonal
         case clearedPersonal
         case importProjectVocabulary
@@ -643,6 +645,8 @@ enum L10n {
         .fuzzyPinyinCaption: "默认关闭，按标准拼音区分平翘舌。开启后仅容错 n/l 与前后鼻音（in/ing 等），不会再混淆 z/zh、c/ch、s/sh。",
         .personalLearning: "拼音与语音共同学习",
         .personalLearningCaption: "在本机记住选词和听写中的常用中文词组，用于拼音联想和本地语音识别。清除时保留 Rime 词库和手动词表。",
+        .bilingualIDEAssociations: "开发工具中英混输联想",
+        .bilingualIDEAssociationsCaption: "在 Cursor、VS Code、Xcode 和终端等开发应用中，中文动词上屏后自动联想常用英文技术词（如「优化 → latency」）。",
         .clearPersonal: "清除共同学习记录",
         .clearedPersonal: "已清除共同学习记录。",
         .importProjectVocabulary: "导入当前仓库词汇",
@@ -1048,6 +1052,8 @@ enum L10n {
         .fuzzyPinyinCaption: "Off by default — standard Hanyu Pinyin keeps z/zh, c/ch, s/sh distinct. When on, only n/l and nasal finals (in/ing…) are tolerated.",
         .personalLearning: "Learn from Pinyin and dictation",
         .personalLearningCaption: "Remember Chinese terms on this Mac for Pinyin suggestions and on-device speech recognition. Clearing these preferences keeps Rime and manual dictionaries.",
+        .bilingualIDEAssociations: "Bilingual associations in dev tools",
+        .bilingualIDEAssociationsCaption: "In IDE and terminal apps (Cursor, VS Code, Xcode, Terminal), suggest common English tech terms after Chinese verbs (e.g. 优化 → latency).",
         .clearPersonal: "Clear shared learning history",
         .clearedPersonal: "Shared learning history cleared.",
         .importProjectVocabulary: "Import project vocabulary",
@@ -1444,6 +1450,8 @@ enum L10n {
         .fuzzyPinyinCaption: "既定はオフ。標準拼音どおり平舌/翹舌を区別します。オン時も n/l と前後鼻音のみで、z/zh・c/ch・s/sh は混ぜません。",
         .personalLearning: "拼音と音声の共通学習",
         .personalLearningCaption: "中国語の語句をこの Mac に保存し、拼音の候補と端末内の音声認識に使います。消去しても Rime 辞書と手動の辞書は残ります。",
+        .bilingualIDEAssociations: "開発ツールで中英混在の連想",
+        .bilingualIDEAssociationsCaption: "Cursor、VS Code、Xcode、ターミナルなどの開発アプリで、中国語の動詞の後に英語の技術語を候補表示します。",
         .clearPersonal: "共通の学習履歴を消去",
         .clearedPersonal: "共通の学習履歴を消去しました。",
         .importProjectVocabulary: "プロジェクト語彙を取り込む",
