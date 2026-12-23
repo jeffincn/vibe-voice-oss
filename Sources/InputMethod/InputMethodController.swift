@@ -90,7 +90,12 @@ final class InputMethodController: IMKInputController {
     private var writingContext: WritingContext?
     private lazy var embedding = NLEmbedding.wordEmbedding(for: .simplifiedChinese)
     private lazy var associationTopicTracker = AssociationTopicTracker(embedding: embedding)
-    private let asyncSemanticProvider: AsyncSemanticAssociationProvider = NoOpAsyncSemanticProvider.shared
+    private lazy var asyncSemanticProvider: AsyncSemanticAssociationProvider = CachingAsyncSemanticProvider(
+        backend: CompositeSemanticAssociationBackend([
+            TinyAssociationLMBackend(),
+            ContextualSemanticAssociationBackend(embedding: embedding),
+        ])
+    )
     private var sessionContext = ""
     /// True when librime reports no further engine pages after the current one.
     private var rimeIsLastPage = true
@@ -1048,7 +1053,8 @@ final class InputMethodController: IMKInputController {
             scene: scene,
             allowBilingual: scene == .ideTerminal && AssociationPreferences.isBilingualIDEEnabled()
         )
-        let asyncHits = asyncSemanticProvider.isAvailable
+        let asyncEnabled = AssociationPreferences.isAsyncSemanticEnabled()
+        let asyncHits = (asyncEnabled && asyncSemanticProvider.isAvailable)
             ? asyncSemanticProvider.cachedCandidates(for: asyncReq)
             : []
         let suggestions = AssociationPredictor.shared.predict(
@@ -1080,6 +1086,46 @@ final class InputMethodController: IMKInputController {
         rimePageNumber = 0
         rimeIsLastPage = true
         showCandidates(client: sender)
+
+        // Stage 3 async semantic slow path: prefetch off the IMK keystroke
+        // thread and gently merge only if the user has not navigated yet.
+        if asyncEnabled, asyncSemanticProvider.isAvailable, asyncHits.isEmpty {
+            final class WeakBox: @unchecked Sendable {
+                weak var value: InputMethodController?
+                init(_ value: InputMethodController?) { self.value = value }
+            }
+            let controllerBox = WeakBox(self)
+            asyncSemanticProvider.prefetch(request: asyncReq) { freshHits in
+                guard !freshHits.isEmpty else { return }
+                DispatchQueue.main.async {
+                    guard let self = controllerBox.value,
+                          self.showingAssociations,
+                          self.associationGeneration == generation,
+                          !self.associationNavigated,
+                          !IsSecureEventInputEnabled(),
+                          AssociationPreferences.isAsyncSemanticEnabled() else { return }
+                    let merged = AssociationPredictor.shared.predict(
+                        after: committed,
+                        context: fullContext,
+                        previousWord: prevWord,
+                        bundleIdentifier: bundleID,
+                        lexicon: .shared,
+                        vocabulary: self.vocabulary,
+                        ngramStore: .shared,
+                        topicTracker: self.associationTopicTracker,
+                        ranker: AssociationRankerFactory.shared,
+                        asyncCandidates: freshHits
+                    )
+                    guard !merged.isEmpty,
+                          merged.map(\.text) != self.lastAssociationCandidates else { return }
+                    self.lastAssociationCandidates = merged.map(\.text)
+                    self.displayed = merged
+                    self.highlight = AssociationPreferences.isSpaceCommitEnabled() ? 0 : -1
+                    self.pageStart = 0
+                    self.showCandidates(client: self.client())
+                }
+            }
+        }
 
         // Chromium/Electron/web editors sometimes reflow the caret rect one
         // frame after `insertText`. Re-anchor the visible bar smoothly.

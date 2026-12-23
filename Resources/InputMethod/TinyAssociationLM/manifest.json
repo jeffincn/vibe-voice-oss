@@ -1,0 +1,19 @@
+{
+  "modelID": "vibe-tiny-association-lm-2a",
+  "version": "1.0.0",
+  "format": "coreml-mlprogram",
+  "inputs": {
+    "context_ids": "int32[1, 8]",
+    "candidate_ids": "int32[1, 16]"
+  },
+  "outputs": {
+    "scores": "float32[1, 16]",
+    "topic_vec": "float32[1, 64]"
+  },
+  "vocabSize": 8192,
+  "corpusPairs": 0,
+  "parameters": 541440,
+  "minOS": "15.0",
+  "valTop1Of16": 0.6753,
+  "purpose": "Scheme 2A fixed-shape Core ML next-word scorer and topic vector extractor"
+}

@@ -141,6 +141,18 @@ if [[ -d "$ROOT/Resources/InputMethod/AssociationRanker/VibeAssociationRanker.ml
         exit 1
     fi
 fi
+if [[ -d "$ROOT/Resources/InputMethod/TinyAssociationLM/VibeTinyAssociationLM.mlpackage" ]]; then
+    TINY_LM="$IMK_STAGED/Contents/Resources/TinyAssociationLM"
+    mkdir -p "$TINY_LM"
+    xcrun coremlcompiler compile "$ROOT/Resources/InputMethod/TinyAssociationLM/VibeTinyAssociationLM.mlpackage" "$TINY_LM"
+    if [[ -f "$ROOT/Resources/InputMethod/TinyAssociationLM/vocab.json" ]]; then
+        cp "$ROOT/Resources/InputMethod/TinyAssociationLM/vocab.json" "$TINY_LM/vocab.json"
+    fi
+    if [[ ! -d "$TINY_LM/VibeTinyAssociationLM.mlmodelc" ]]; then
+        echo "error: VibeTinyAssociationLM.mlmodelc failed to compile" >&2
+        exit 1
+    fi
+fi
 
 # Follow the linked libraries instead of copying every alias from a fixed
 # list of Homebrew formulae. Include transitive dependencies of the plugins.

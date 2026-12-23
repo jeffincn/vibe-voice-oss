@@ -9,4 +9,5 @@ dist/
 .swiftpm/xcode/xcuserdata/
 .swiftpm/config/registries.json
 __pycache__/
+.venv-assoc/
 Vendor/sherpa-onnx/lib/

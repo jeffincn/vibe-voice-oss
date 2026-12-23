@@ -112,6 +112,7 @@ public enum AppSceneBucket: String, Codable, Sendable, CaseIterable {
 public enum AssociationPreferences {
     public static let bilingualIDEDisabledKey = "association.bilingualIDE.disabled"
     public static let spaceCommitDisabledKey = "association.spaceCommit.disabled"
+    public static let asyncSemanticDisabledKey = "association.asyncSemantic.disabled"
 
     /// Default `true`: IDE/Terminal apps suggest English technical terms after
     /// Chinese verbs (e.g. `优化 → latency`, `跑 → benchmark`).
@@ -136,5 +137,17 @@ public enum AssociationPreferences {
     public static func setSpaceCommitEnabled(_ enabled: Bool, defaults: UserDefaults? = nil) {
         let store = defaults ?? UserDefaults(suiteName: CandidateRankerFactory.defaultsSuiteName)
         store?.set(!enabled, forKey: spaceCommitDisabledKey)
+    }
+
+    /// Default `true`: run the non-blocking Stage 3 semantic slow path off the
+    /// IMK keystroke thread and merge cached candidates into L1+L2 ranking.
+    public static func isAsyncSemanticEnabled(defaults: UserDefaults? = nil) -> Bool {
+        let store = defaults ?? UserDefaults(suiteName: CandidateRankerFactory.defaultsSuiteName)
+        return store?.bool(forKey: asyncSemanticDisabledKey) != true
+    }
+
+    public static func setAsyncSemanticEnabled(_ enabled: Bool, defaults: UserDefaults? = nil) {
+        let store = defaults ?? UserDefaults(suiteName: CandidateRankerFactory.defaultsSuiteName)
+        store?.set(!enabled, forKey: asyncSemanticDisabledKey)
     }
 }
