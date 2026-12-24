@@ -61,6 +61,9 @@ final class InputMethodController: IMKInputController {
     private var lastAssociationTrigger = ""
     private var lastAssociationCandidates: [String] = []
     private var lastAssociationBundleID: String?
+    private var lastAssociationScene: AppSceneBucket = .general
+    private var lastAssociationSource: AssociationMetrics.Source = .l1L2
+    private var lastAssociationMetricsOpen = false
     private var lastVote: (row: RimeCandidate, context: PredictionContext, previous: String)?
     private var forcingCommit = false
     private var bridgeTimer: Timer?
@@ -90,12 +93,18 @@ final class InputMethodController: IMKInputController {
     private var writingContext: WritingContext?
     private lazy var embedding = NLEmbedding.wordEmbedding(for: .simplifiedChinese)
     private lazy var associationTopicTracker = AssociationTopicTracker(embedding: embedding)
-    private lazy var asyncSemanticProvider: AsyncSemanticAssociationProvider = CachingAsyncSemanticProvider(
-        backend: CompositeSemanticAssociationBackend([
-            TinyAssociationLMBackend(),
-            ContextualSemanticAssociationBackend(embedding: embedding),
-        ])
-    )
+    private lazy var asyncSemanticProvider: AsyncSemanticAssociationProvider = {
+        let tracker = associationTopicTracker
+        return CachingAsyncSemanticProvider(
+            backend: CompositeSemanticAssociationBackend([
+                TinyAssociationLMBackend(),
+                ContextualSemanticAssociationBackend(embedding: embedding),
+            ]),
+            onTopicVector: { vector, scene in
+                tracker.ingestTopicVector(vector, scene: scene)
+            }
+        )
+    }()
     private var sessionContext = ""
     /// True when librime reports no further engine pages after the current one.
     private var rimeIsLastPage = true
@@ -443,7 +452,7 @@ final class InputMethodController: IMKInputController {
                 syncAssociationMarkedPreview(client: sender)
                 return ok
             case kVK_Space:
-                if !hasModifier && highlight >= 0 {
+                if !hasModifier && highlight >= 0 && AssociationPreferences.isSpaceCommitEnabled() {
                     return commitAssociation(at: highlight, client: sender)
                 }
                 previousChoice = ""
@@ -1003,6 +1012,20 @@ final class InputMethodController: IMKInputController {
             return
         }
         clearAssociationMarkedPreview(client: sender)
+        if lastAssociationMetricsOpen, !forcingCommit, !IsSecureEventInputEnabled() {
+            lastAssociationMetricsOpen = false
+            if recordSkip {
+                AssociationMetrics.shared.recordSkipAndContinue(
+                    scene: lastAssociationScene,
+                    source: lastAssociationSource
+                )
+            } else {
+                AssociationMetrics.shared.recordDismiss(
+                    scene: lastAssociationScene,
+                    source: lastAssociationSource
+                )
+            }
+        }
         if recordSkip,
            !forcingCommit,
            !IsSecureEventInputEnabled(),
@@ -1080,8 +1103,15 @@ final class InputMethodController: IMKInputController {
         lastAssociationTrigger = committed
         lastAssociationCandidates = suggestions.map(\.text)
         lastAssociationBundleID = bundleID
+        lastAssociationScene = scene
+        let initialSource: AssociationMetrics.Source = asyncHits.isEmpty ? .l1L2 : .l32A
+        lastAssociationSource = initialSource
+        lastAssociationMetricsOpen = !forcingCommit && !IsSecureEventInputEnabled()
+        if lastAssociationMetricsOpen {
+            AssociationMetrics.shared.recordImpression(scene: scene, source: initialSource)
+        }
         displayed = suggestions
-        highlight = AssociationPreferences.isSpaceCommitEnabled() ? 0 : -1
+        highlight = AssociationPreferences.isAutoFocusBarEnabled() ? 0 : -1
         pageStart = 0
         rimePageNumber = 0
         rimeIsLastPage = true
@@ -1118,9 +1148,17 @@ final class InputMethodController: IMKInputController {
                     )
                     guard !merged.isEmpty,
                           merged.map(\.text) != self.lastAssociationCandidates else { return }
+                    if self.lastAssociationMetricsOpen, self.lastAssociationSource == .l1L2 {
+                        self.lastAssociationSource = .l32A
+                        AssociationMetrics.shared.promoteImpressionSource(
+                            scene: self.lastAssociationScene,
+                            from: .l1L2,
+                            to: .l32A
+                        )
+                    }
                     self.lastAssociationCandidates = merged.map(\.text)
                     self.displayed = merged
-                    self.highlight = AssociationPreferences.isSpaceCommitEnabled() ? 0 : -1
+                    self.highlight = AssociationPreferences.isAutoFocusBarEnabled() ? 0 : -1
                     self.pageStart = 0
                     self.showCandidates(client: self.client())
                 }
@@ -1149,7 +1187,14 @@ final class InputMethodController: IMKInputController {
         let shownSnapshot = lastAssociationCandidates
         let triggerSnapshot = lastAssociationTrigger
         let bundleSnapshot = lastAssociationBundleID
+        let sceneSnapshot = lastAssociationScene
+        let sourceSnapshot = lastAssociationSource
+        let metricsWereOpen = lastAssociationMetricsOpen
+        lastAssociationMetricsOpen = false
         dismissAssociations(client: sender)
+        if metricsWereOpen, !forcingCommit, !IsSecureEventInputEnabled() {
+            AssociationMetrics.shared.recordSelection(scene: sceneSnapshot, source: sourceSnapshot)
+        }
         insertCommitted(candidate.text, client: sender)
         if !forcingCommit, !IsSecureEventInputEnabled(), vocabulary.enabled, sender is IMKTextInput {
             if !triggerSnapshot.isEmpty, !shownSnapshot.isEmpty {

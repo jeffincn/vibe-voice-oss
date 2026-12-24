@@ -31,6 +31,7 @@ struct AssociationBenchmarkTests {
         let badCaseViolations: Int
         let negativeSuppressionAccuracy: Double
         let invalidIntrusionRate: Double
+        let offlineProxyAnnoyanceRate: Double
         let latencyP50Ms: Double
         let latencyP95Ms: Double
         let latencyP99Ms: Double
@@ -104,6 +105,7 @@ struct AssociationBenchmarkTests {
         var positiveCount = 0
         var mrrSum = 0.0
         var recall5Hits = 0
+        var proxyAnnoyanceCount = 0
         var ksrSaved = 0.0
         var ksrPossible = 0.0
         var negCount = 0
@@ -171,6 +173,9 @@ struct AssociationBenchmarkTests {
                         ksrPossible += typingCost
                     }
                 } else {
+                    if !top5.isEmpty {
+                        proxyAnnoyanceCount += 1
+                    }
                     failures.append("[\(c.id)] expected one of \(expected), got \(top5)")
                     ksrPossible += 6.0
                 }
@@ -195,6 +200,7 @@ struct AssociationBenchmarkTests {
         let recallAt5 = positiveCount > 0 ? Double(recall5Hits) / Double(positiveCount) : 1.0
         let negAcc = negCount > 0 ? Double(negCorrect) / Double(negCount) : 1.0
         let intrusionRate = 1.0 - negAcc
+        let offlineProxyAnnoyanceRate = positiveCount > 0 ? Double(proxyAnnoyanceCount) / Double(positiveCount) : 0.0
         let estimatedKSR = ksrPossible > 0 ? ksrSaved / ksrPossible : 0.0
 
         var byCategory: [String: CategorySummary] = [:]
@@ -215,6 +221,7 @@ struct AssociationBenchmarkTests {
             badCaseViolations: badCaseViolations,
             negativeSuppressionAccuracy: negAcc,
             invalidIntrusionRate: intrusionRate,
+            offlineProxyAnnoyanceRate: offlineProxyAnnoyanceRate,
             latencyP50Ms: percentile(0.50),
             latencyP95Ms: percentile(0.95),
             latencyP99Ms: percentile(0.99),

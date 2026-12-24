@@ -14,12 +14,20 @@ public final class AssociationTopicTracker: @unchecked Sendable {
     private static let maxVectorCache = 512
     private static let emaAlpha = 0.25
     private static let contextTailLimit = 256
+    private static let neuralIdleExpirySeconds: TimeInterval = 600
+
+    private struct NeuralTopicState {
+        var centroid: [Double]
+        var updatedAt: Date
+    }
 
     private let lock = NSLock()
     private let embedding: NLEmbedding?
     private var vectorCache: [String: [Double]] = [:]
     private var anchors: [[Double]] = []
     private var emaCentroid: [Double] = []
+    private var neuralTopicByScene: [AppSceneBucket: NeuralTopicState] = [:]
+    private var activeScene: AppSceneBucket = .general
     private var lastContextKey = ""
     private var lastBundleID = ""
 
@@ -32,10 +40,16 @@ public final class AssociationTopicTracker: @unchecked Sendable {
         return !anchors.isEmpty || !emaCentroid.isEmpty
     }
 
+    public var hasNeuralTopicContext: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return neuralTopicByScene[activeScene] != nil
+    }
+
     public func reset() {
         lock.lock(); defer { lock.unlock() }
         anchors.removeAll(keepingCapacity: true)
         emaCentroid.removeAll(keepingCapacity: true)
+        neuralTopicByScene.removeAll(keepingCapacity: true)
         lastContextKey = ""
         lastBundleID = ""
     }
@@ -44,13 +58,86 @@ public final class AssociationTopicTracker: @unchecked Sendable {
     /// cross-app context never bleeds between IDE, chat, and document windows.
     public func switchHostApp(_ bundleIdentifier: String?) {
         let key = bundleIdentifier ?? ""
+        let scene = AppSceneBucket.classify(bundleIdentifier: bundleIdentifier)
         lock.lock(); defer { lock.unlock() }
         if !lastBundleID.isEmpty, lastBundleID != key {
             anchors.removeAll(keepingCapacity: true)
             emaCentroid.removeAll(keepingCapacity: true)
             lastContextKey = ""
         }
+        activeScene = scene
         lastBundleID = key
+    }
+
+    /// Smoothly fold a Scheme 2A `topicVector` (64-dim) into the scene-bucketed
+    /// neural EMA centroid without touching the `NLEmbedding` anchor space.
+    /// Long pauses (>10 min) automatically reset the bucket before ingesting.
+    public func ingestTopicVector(
+        _ vector: [Float],
+        scene: AppSceneBucket? = nil,
+        alpha: Double = 0.25,
+        now: Date = Date()
+    ) {
+        guard !vector.isEmpty else { return }
+        let doubles = vector.map(Double.init)
+        let norm = sqrt(vDSP.dot(doubles, doubles))
+        guard norm > 0, norm.isFinite else { return }
+        let unit = vDSP.divide(doubles, norm)
+        let clampedAlpha = min(1.0, max(0.05, alpha))
+
+        lock.lock(); defer { lock.unlock() }
+        let bucket = scene ?? activeScene
+        if let existing = neuralTopicByScene[bucket],
+           existing.centroid.count == unit.count,
+           now.timeIntervalSince(existing.updatedAt) <= Self.neuralIdleExpirySeconds {
+            let oneMinus = 1.0 - clampedAlpha
+            var updated = [Double](repeating: 0.0, count: unit.count)
+            for i in 0..<unit.count {
+                updated[i] = oneMinus * existing.centroid[i] + clampedAlpha * unit[i]
+            }
+            let updatedNorm = sqrt(vDSP.dot(updated, updated))
+            if updatedNorm > 0, updatedNorm.isFinite {
+                neuralTopicByScene[bucket] = NeuralTopicState(
+                    centroid: vDSP.divide(updated, updatedNorm),
+                    updatedAt: now
+                )
+                return
+            }
+        }
+        neuralTopicByScene[bucket] = NeuralTopicState(centroid: unit, updatedAt: now)
+    }
+
+    /// Returns the L2-normalized Scheme 2A neural topic vector for `scene`,
+    /// or `nil` if empty/expired.
+    public func neuralTopicVector(for scene: AppSceneBucket? = nil, now: Date = Date()) -> [Double]? {
+        lock.lock(); defer { lock.unlock() }
+        let bucket = scene ?? activeScene
+        guard let state = neuralTopicByScene[bucket] else { return nil }
+        if now.timeIntervalSince(state.updatedAt) > Self.neuralIdleExpirySeconds {
+            neuralTopicByScene.removeValue(forKey: bucket)
+            return nil
+        }
+        return state.centroid
+    }
+
+    /// Cosine similarity in [0, 1] between a candidate 2A `topicVector` and the
+    /// scene-bucketed neural EMA centroid.
+    public func neuralSimilarity(
+        with topicVector: [Float],
+        scene: AppSceneBucket? = nil,
+        now: Date = Date()
+    ) -> Double {
+        guard !topicVector.isEmpty else { return 0 }
+        let doubles = topicVector.map(Double.init)
+        let norm = sqrt(vDSP.dot(doubles, doubles))
+        guard norm > 0, norm.isFinite else { return 0 }
+        let unit = vDSP.divide(doubles, norm)
+
+        guard let centroid = neuralTopicVector(for: scene, now: now),
+              centroid.count == unit.count else {
+            return 0
+        }
+        return min(1.0, max(0.0, vDSP.dot(unit, centroid)))
     }
 
     /// Incrementally record a committed content word into the sliding topic window.

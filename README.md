@@ -2,19 +2,19 @@
 
 Linghan combines menu bar dictation and a macOS Pinyin input source. Dictate at the caret with on-device ASR or a configured endpoint. Type with Rime and local Core ML candidate ranking. The open-source project is **Vibe Voice OSS**.
 
-[Download 0.9.4](https://github.com/jeffincn/vibe-voice-oss/releases/tag/v0.9.4) · [Changelog](CHANGELOG.md) · [1.0.0 开发计划](docs/roadmap-1.0.0.md) · [License](LICENSE)
+[Download 0.9.5](https://github.com/jeffincn/vibe-voice-oss/releases/tag/v0.9.5) · [Changelog](CHANGELOG.md) · [1.0.0 开发计划](docs/roadmap-1.0.0.md) · [License](LICENSE)
 
 ![Linghan application icon, menu bar input source and candidate panel](docs/linghan-090.png)
 
 ## Install
 
-Requires **Apple Silicon and macOS 15 or later**. The 0.9.4 apps use Apple Development signatures. The installer packages themselves are unsigned and the release is not notarized. macOS may block these downloads. The source build below is an alternative.
+Requires **Apple Silicon and macOS 15 or later**. The 0.9.5 apps use Apple Development signatures. The installer packages themselves are unsigned and the release is not notarized. macOS may block these downloads. The source build below is an alternative.
 
-Download the components you need from the [0.9.4 release](https://github.com/jeffincn/vibe-voice-oss/releases/tag/v0.9.4). Each has a corresponding SHA-256 file.
+Download the components you need from the [0.9.5 release](https://github.com/jeffincn/vibe-voice-oss/releases/tag/v0.9.5). Each has a corresponding SHA-256 file.
 
-- **Both:** Quit Linghan and run `Linghan-v0.9.4.pkg`. Use this installer once if you installed the ad-hoc signed 0.9.2 GitHub build, which cannot verify same-team updates.
-- **Dictation:** Unzip `Linghan-v0.9.4.zip` and move `Linghan.app` to Applications. Quit old versions before opening Linghan. Allow Microphone to record and Accessibility to insert text automatically. Choose **Prepare Model** in Settings for local WhisperKit or Qwen3-ASR, or configure your own ASR endpoint.
-- **Pinyin:** Install `Linghan-InputMethod-v0.9.4.pkg`. Reopen System Settings → Keyboard → Text Input → Edit. Use **+** → Chinese, Simplified → **Linghan** (灵翰) if it is not already listed. Switch to Linghan and type `nihao` then Space to enter 你好. Pinyin alone needs no microphone or Accessibility permission.
+- **Both:** Quit Linghan and run `Linghan-v0.9.5.pkg`. Use this installer once if you installed the ad-hoc signed 0.9.2 GitHub build, which cannot verify same-team updates.
+- **Dictation:** Unzip `Linghan-v0.9.5.zip` and move `Linghan.app` to Applications. Quit old versions before opening Linghan. Allow Microphone to record and Accessibility to insert text automatically. Choose **Prepare Model** in Settings for local WhisperKit or Qwen3-ASR, or configure your own ASR endpoint.
+- **Pinyin:** Install `Linghan-InputMethod-v0.9.5.pkg`. Reopen System Settings → Keyboard → Text Input → Edit. Use **+** → Chinese, Simplified → **Linghan** (灵翰) if it is not already listed. Switch to Linghan and type `nihao` then Space to enter 你好. Pinyin alone needs no microphone or Accessibility permission.
 
 If an upgrade leaves a stale name or a blank icon, switch to ABC and remove and re-add just the Linghan entry. If macOS has not discovered the new input source, save your work and log out and back in.
 

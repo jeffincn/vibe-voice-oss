@@ -1,5 +1,13 @@
 # Changelog
 
+## Linghan / 灵翰 0.9.5
+
+Dictation build 158 · Pinyin build 82 · macOS 15+ on Apple Silicon
+
+- **Stage 3 async semantic associations & Scheme 2A Core ML LM:** Ships a fixed-shape `VibeTinyAssociationLM` Core ML scorer (`8192` vocab, `541K` parameters) bundled with the input method alongside `CachingAsyncSemanticProvider` (LRU/TTL cache, timeout guard, non-blocking off-keystroke prefetch). Fresh suggestions merge gently only before manual navigation.
+- **Neural topic feedback & lightweight association metrics:** Feeds Scheme 2A 64-dim topic vectors into a scene-bucketed EMA centroid with 10-minute idle expiry (`AssociationTopicTracker`), and tracks scene/source impressions, selections, skips, and dismissals (`AssociationMetrics`).
+- **New association settings (on by default):** Adds **Auto-focus association bar** (`autoFocusBarDisabledKey`, decoupled from Space-commit so turning it off displays suggestions without pre-selecting item #1 until Tab/arrows are pressed) and **Async semantic associations (Stage 3)** toggles in Settings with `zh-Hans`, `en`, and `ja` copy.
+
 ## Linghan / 灵翰 0.9.4
 
 Dictation build 151 · Pinyin build 77 · macOS 15+ on Apple Silicon

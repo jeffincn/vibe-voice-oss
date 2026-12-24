@@ -55,6 +55,8 @@ def main() -> None:
     print(f"Bad-case violations       : {report['badCaseViolations']}")
     print(f"Negative suppression acc. : {report['negativeSuppressionAccuracy']:.4f}")
     print(f"Invalid intrusion rate    : {report['invalidIntrusionRate']:.4f}")
+    if "offlineProxyAnnoyanceRate" in report:
+        print(f"Proxy annoyance rate (pos): {report['offlineProxyAnnoyanceRate']:.4f}")
     print(f"Latency P50 / P95 / P99   : {report['latencyP50Ms']:.3f} / {report['latencyP95Ms']:.3f} / {report['latencyP99Ms']:.3f} ms")
     print("\nBy category:")
     for cat, stats in sorted(report.get("byCategory", {}).items()):

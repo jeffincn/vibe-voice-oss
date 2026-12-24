@@ -194,26 +194,34 @@ public final class TinyAssociationLMBackend: SemanticAssociationBackend, @unchec
     }
 
     public func predict(for request: AsyncSemanticRequest) -> [AsyncSemanticCandidate] {
-        guard lm.isAvailable, !request.trigger.isEmpty else { return [] }
+        predictWithTopic(for: request).candidates
+    }
+
+    public func predictWithTopic(for request: AsyncSemanticRequest) -> AsyncSemanticPrediction {
+        guard lm.isAvailable, !request.trigger.isEmpty else {
+            return AsyncSemanticPrediction(candidates: [], topicVector: nil)
+        }
         let pool: [String]
         if ngramStore.isReady {
             pool = ngramStore
                 .bigramCandidates(after: request.trigger, limit: TinyAssociationLMContract.candidateBatchSize)
                 .map(\.text)
         } else {
-            return []
+            return AsyncSemanticPrediction(candidates: [], topicVector: nil)
         }
-        guard !pool.isEmpty else { return [] }
+        guard !pool.isEmpty else {
+            return AsyncSemanticPrediction(candidates: [], topicVector: nil)
+        }
 
         var context: [String] = []
         if !request.previousWord.isEmpty { context.append(request.previousWord) }
         context.append(request.trigger)
 
         guard let scored = lm.score(contextTokens: context, candidates: pool) else {
-            return []
+            return AsyncSemanticPrediction(candidates: [], topicVector: nil)
         }
 
-        return scored.scores
+        let candidates = scored.scores
             .filter { $0.value >= 0.35 }
             .sorted { lhs, rhs in
                 if lhs.value != rhs.value { return lhs.value > rhs.value }
@@ -221,6 +229,10 @@ public final class TinyAssociationLMBackend: SemanticAssociationBackend, @unchec
             }
             .prefix(6)
             .map { AsyncSemanticCandidate(text: $0.key, confidence: $0.value, source: Self.sourceTag) }
+        return AsyncSemanticPrediction(
+            candidates: candidates,
+            topicVector: scored.topicVector.isEmpty ? nil : scored.topicVector
+        )
     }
 }
 
@@ -237,10 +249,23 @@ public final class CompositeSemanticAssociationBackend: SemanticAssociationBacke
     }
 
     public func predict(for request: AsyncSemanticRequest) -> [AsyncSemanticCandidate] {
+        predictWithTopic(for: request).candidates
+    }
+
+    public func predictWithTopic(for request: AsyncSemanticRequest) -> AsyncSemanticPrediction {
+        var fallbackTopic: [Float]?
         for backend in backends where backend.isAvailable {
-            let hits = backend.predict(for: request)
-            if !hits.isEmpty { return hits }
+            let prediction = backend.predictWithTopic(for: request)
+            if fallbackTopic == nil, let vec = prediction.topicVector, !vec.isEmpty {
+                fallbackTopic = vec
+            }
+            if !prediction.candidates.isEmpty {
+                return AsyncSemanticPrediction(
+                    candidates: prediction.candidates,
+                    topicVector: prediction.topicVector ?? fallbackTopic
+                )
+            }
         }
-        return []
+        return AsyncSemanticPrediction(candidates: [], topicVector: fallbackTopic)
     }
 }

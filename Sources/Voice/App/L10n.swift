@@ -193,8 +193,12 @@ enum L10n {
         case personalLearningCaption
         case bilingualIDEAssociations
         case bilingualIDEAssociationsCaption
+        case autoFocusAssociationBar
+        case autoFocusAssociationBarCaption
         case spaceCommitAssociations
         case spaceCommitAssociationsCaption
+        case asyncSemanticAssociations
+        case asyncSemanticAssociationsCaption
         case clearPersonal
         case clearedPersonal
         case importProjectVocabulary
@@ -661,8 +665,12 @@ enum L10n {
         .personalLearningCaption: "在本机记住选词和听写中的常用中文词组，用于拼音联想和本地语音识别。清除时保留 Rime 词库和手动词表。",
         .bilingualIDEAssociations: "开发工具中英混输联想",
         .bilingualIDEAssociationsCaption: "在 Cursor、VS Code、Xcode 和终端等开发应用中，中文动词上屏后自动联想常用英文技术词（如「优化 → latency」）。",
+        .autoFocusAssociationBar: "联想时自动聚焦候选栏",
+        .autoFocusAssociationBarCaption: "默认开启。词组上屏后出现联想栏时自动高亮第 1 个候选词；关闭后仅展示联想候选，需按 Tab/方向键手动聚焦或用数字键选词。",
         .spaceCommitAssociations: "空格键直接上屏并连续联想",
-        .spaceCommitAssociationsCaption: "开启后默认高亮第 1 个联想词，按空格即可连续上屏；Shift+空格输入普通空格，未按 Tab/方向键时回车仍正常换行或发送。",
+        .spaceCommitAssociationsCaption: "开启且候选栏已聚焦时，按空格即可连续上屏；Shift+空格输入普通空格，未按 Tab/方向键时回车仍正常换行或发送。",
+        .asyncSemanticAssociations: "异步语义联想（Stage 3）",
+        .asyncSemanticAssociationsCaption: "默认开启。在后台线程运行 Core ML 小模型与语义向量补全，不阻塞按键响应；结果仅在未手动导航时合入联想栏。",
         .clearPersonal: "清除共同学习记录",
         .clearedPersonal: "已清除共同学习记录。",
         .importProjectVocabulary: "导入当前仓库词汇",
@@ -1076,8 +1084,12 @@ enum L10n {
         .personalLearningCaption: "Remember Chinese terms on this Mac for Pinyin suggestions and on-device speech recognition. Clearing these preferences keeps Rime and manual dictionaries.",
         .bilingualIDEAssociations: "Bilingual associations in dev tools",
         .bilingualIDEAssociationsCaption: "In IDE and terminal apps (Cursor, VS Code, Xcode, Terminal), suggest common English tech terms after Chinese verbs (e.g. 优化 → latency).",
+        .autoFocusAssociationBar: "Auto-focus association bar",
+        .autoFocusAssociationBarCaption: "On by default. Automatically highlights the first association when the bar appears; turn off manually to show suggestions without pre-selecting until you press Tab or arrow keys.",
         .spaceCommitAssociations: "Press Space to chain associations",
-        .spaceCommitAssociationsCaption: "Highlight the first association by default so Space commits and chains to the next word. Shift+Space inserts a space; Return sends or inserts a newline unless you navigated with Tab or arrows.",
+        .spaceCommitAssociationsCaption: "When on and the bar is focused, Space commits and chains to the next word. Shift+Space inserts a space; Return sends or inserts a newline unless you navigated with Tab or arrows.",
+        .asyncSemanticAssociations: "Async semantic associations (Stage 3)",
+        .asyncSemanticAssociationsCaption: "On by default. Runs the compact Core ML LM and semantic expansion off the keystroke thread, merging fresh suggestions only before manual navigation.",
         .clearPersonal: "Clear shared learning history",
         .clearedPersonal: "Shared learning history cleared.",
         .importProjectVocabulary: "Import project vocabulary",
@@ -1482,8 +1494,12 @@ enum L10n {
         .personalLearningCaption: "中国語の語句をこの Mac に保存し、拼音の候補と端末内の音声認識に使います。消去しても Rime 辞書と手動の辞書は残ります。",
         .bilingualIDEAssociations: "開発ツールで中英混在の連想",
         .bilingualIDEAssociationsCaption: "Cursor、VS Code、Xcode、ターミナルなどの開発アプリで、中国語の動詞の後に英語の技術語を候補表示します。",
+        .autoFocusAssociationBar: "連想バーを自動でフォーカス",
+        .autoFocusAssociationBarCaption: "既定でオン。連想バー表示時に最初の候補を自動選択します。手動でオフにすると Tab/矢印キーで移動するまで未選択のまま表示します。",
         .spaceCommitAssociations: "スペースキーで連続連想確定",
-        .spaceCommitAssociationsCaption: "オンにすると最初の連想候補を自動選択し、スペースで連続確定できます。Shift+スペースで空白を入力し、Tab/矢印キー未使用時の Return は改行・送信のままです。",
+        .spaceCommitAssociationsCaption: "オンかつ候補バーがフォーカスされている時、スペースで連続確定できます。Shift+スペースで空白を入力し、Tab/矢印キー未使用時の Return は改行・送信のままです。",
+        .asyncSemanticAssociations: "非同期セマンティック連想（Stage 3）",
+        .asyncSemanticAssociationsCaption: "既定でオン。キー入力スレッド外で軽量 Core ML LM と意味拡張を実行し、手動操作前のみ候補へ統合します。",
         .clearPersonal: "共通の学習履歴を消去",
         .clearedPersonal: "共通の学習履歴を消去しました。",
         .importProjectVocabulary: "プロジェクト語彙を取り込む",

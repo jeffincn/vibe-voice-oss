@@ -112,6 +112,7 @@ public enum AppSceneBucket: String, Codable, Sendable, CaseIterable {
 public enum AssociationPreferences {
     public static let bilingualIDEDisabledKey = "association.bilingualIDE.disabled"
     public static let spaceCommitDisabledKey = "association.spaceCommit.disabled"
+    public static let autoFocusBarDisabledKey = "association.autoFocusBar.disabled"
     public static let asyncSemanticDisabledKey = "association.asyncSemantic.disabled"
 
     /// Default `true`: IDE/Terminal apps suggest English technical terms after
@@ -126,9 +127,22 @@ public enum AssociationPreferences {
         store?.set(!enabled, forKey: bilingualIDEDisabledKey)
     }
 
-    /// Default `true`: highlight association item #1 immediately so pressing
-    /// Space commits it and chains into the next association. Shift+Space inserts
-    /// a literal space; Return still sends/newlines until Tab or arrows are used.
+    /// Default `true`: automatically focus/highlight item #1 in the
+    /// association candidate bar when associations appear. Turn off manually
+    /// to show associations without pre-selecting any candidate.
+    public static func isAutoFocusBarEnabled(defaults: UserDefaults? = nil) -> Bool {
+        let store = defaults ?? UserDefaults(suiteName: CandidateRankerFactory.defaultsSuiteName)
+        return store?.bool(forKey: autoFocusBarDisabledKey) != true
+    }
+
+    public static func setAutoFocusBarEnabled(_ enabled: Bool, defaults: UserDefaults? = nil) {
+        let store = defaults ?? UserDefaults(suiteName: CandidateRankerFactory.defaultsSuiteName)
+        store?.set(!enabled, forKey: autoFocusBarDisabledKey)
+    }
+
+    /// Default `true`: pressing Space commits the focused association item and
+    /// chains into the next association. Shift+Space inserts a literal space;
+    /// Return still sends/newlines until Tab or arrows are used.
     public static func isSpaceCommitEnabled(defaults: UserDefaults? = nil) -> Bool {
         let store = defaults ?? UserDefaults(suiteName: CandidateRankerFactory.defaultsSuiteName)
         return store?.bool(forKey: spaceCommitDisabledKey) != true

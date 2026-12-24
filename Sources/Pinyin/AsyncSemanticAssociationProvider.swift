@@ -70,12 +70,33 @@ public extension AsyncSemanticAssociationProvider {
     func reset() {}
 }
 
+/// Combined Stage 3 prediction carrying both ranked candidates and an optional
+/// 64-dim neural topic vector (e.g. from Scheme 2A `TinyAssociationLM`) so
+/// `CachingAsyncSemanticProvider` can feed non-timed-out context back into
+/// `AssociationTopicTracker`.
+public struct AsyncSemanticPrediction: Equatable, Sendable {
+    public let candidates: [AsyncSemanticCandidate]
+    public let topicVector: [Float]?
+
+    public init(candidates: [AsyncSemanticCandidate], topicVector: [Float]? = nil) {
+        self.candidates = candidates
+        self.topicVector = topicVector
+    }
+}
+
 /// Pluggable synchronous worker executed off the IMK keystroke thread by
 /// `CachingAsyncSemanticProvider`. Future distilled Core ML or XPC 0.5B
 /// engines only need to conform to this protocol.
 public protocol SemanticAssociationBackend: AnyObject, Sendable {
     var isAvailable: Bool { get }
     func predict(for request: AsyncSemanticRequest) -> [AsyncSemanticCandidate]
+    func predictWithTopic(for request: AsyncSemanticRequest) -> AsyncSemanticPrediction
+}
+
+public extension SemanticAssociationBackend {
+    func predictWithTopic(for request: AsyncSemanticRequest) -> AsyncSemanticPrediction {
+        AsyncSemanticPrediction(candidates: predict(for: request), topicVector: nil)
+    }
 }
 
 /// Default zero-overhead implementation used when no L3 provider is active.
@@ -123,6 +144,7 @@ public final class CachingAsyncSemanticProvider: AsyncSemanticAssociationProvide
 
     private struct CacheEntry {
         let candidates: [AsyncSemanticCandidate]
+        let topicVector: [Float]?
         let expiresAt: Date
         var lastAccess: UInt64
     }
@@ -133,6 +155,7 @@ public final class CachingAsyncSemanticProvider: AsyncSemanticAssociationProvide
     private let maxPendingJobs: Int
     private let ttl: TimeInterval
     private let now: @Sendable () -> Date
+    private let onTopicVector: (@Sendable ([Float], AppSceneBucket) -> Void)?
 
     private let lock = NSLock()
     private var cache: [CacheKey: CacheEntry] = [:]
@@ -150,7 +173,8 @@ public final class CachingAsyncSemanticProvider: AsyncSemanticAssociationProvide
         maxPendingJobs: Int = 4,
         ttl: TimeInterval = 30,
         queueLabel: String = "app.vibevoice.oss.pinyin.l3-semantic",
-        now: @escaping @Sendable () -> Date = Date.init
+        now: @escaping @Sendable () -> Date = Date.init,
+        onTopicVector: (@Sendable ([Float], AppSceneBucket) -> Void)? = nil
     ) {
         self.backend = backend
         self.maxEntries = max(8, maxEntries)
@@ -158,6 +182,7 @@ public final class CachingAsyncSemanticProvider: AsyncSemanticAssociationProvide
         self.ttl = max(1, ttl)
         self.queue = DispatchQueue(label: queueLabel, qos: .userInitiated)
         self.now = now
+        self.onTopicVector = onTopicVector
 
         let source = DispatchSource.makeMemoryPressureSource(
             eventMask: [.warning, .critical],
@@ -178,16 +203,26 @@ public final class CachingAsyncSemanticProvider: AsyncSemanticAssociationProvide
         guard backend.isAvailable, !request.trigger.isEmpty else { return [] }
         let key = CacheKey(request: request)
         let current = now()
-        lock.lock(); defer { lock.unlock() }
-        guard var entry = cache[key] else { return [] }
+        lock.lock()
+        guard var entry = cache[key] else {
+            lock.unlock()
+            return []
+        }
         if entry.expiresAt <= current {
             cache.removeValue(forKey: key)
+            lock.unlock()
             return []
         }
         accessCounter &+= 1
         entry.lastAccess = accessCounter
         cache[key] = entry
-        return entry.candidates
+        let topicVec = entry.topicVector
+        let out = entry.candidates
+        lock.unlock()
+        if let topicVec, !topicVec.isEmpty {
+            onTopicVector?(topicVec, request.scene)
+        }
+        return out
     }
 
     public func prefetch(
@@ -245,9 +280,11 @@ public final class CachingAsyncSemanticProvider: AsyncSemanticAssociationProvide
                 return
             }
 
-            let results = autoreleasepool {
-                self.backend.predict(for: request)
+            let prediction = autoreleasepool {
+                self.backend.predictWithTopic(for: request)
             }
+            let results = prediction.candidates
+            let topicVec = prediction.topicVector
             let finishedAt = self.now()
 
             self.lock.lock()
@@ -255,11 +292,19 @@ public final class CachingAsyncSemanticProvider: AsyncSemanticAssociationProvide
             let waiters = self.inFlight.removeValue(forKey: key) ?? []
             let validEpoch = (self.epoch == startEpoch)
             if validEpoch {
-                self.insertLocked(key: key, candidates: results, now: finishedAt)
+                self.insertLocked(
+                    key: key,
+                    candidates: results,
+                    topicVector: topicVec,
+                    now: finishedAt
+                )
             }
             self.lock.unlock()
 
             guard validEpoch, finishedAt <= deadline else { return }
+            if let topicVec, !topicVec.isEmpty {
+                self.onTopicVector?(topicVec, request.scene)
+            }
             for waiter in waiters {
                 waiter(results)
             }
@@ -273,10 +318,16 @@ public final class CachingAsyncSemanticProvider: AsyncSemanticAssociationProvide
         epoch &+= 1
     }
 
-    private func insertLocked(key: CacheKey, candidates: [AsyncSemanticCandidate], now: Date) {
+    private func insertLocked(
+        key: CacheKey,
+        candidates: [AsyncSemanticCandidate],
+        topicVector: [Float]?,
+        now: Date
+    ) {
         accessCounter &+= 1
         cache[key] = CacheEntry(
             candidates: candidates,
+            topicVector: topicVector,
             expiresAt: now.addingTimeInterval(ttl),
             lastAccess: accessCounter
         )
