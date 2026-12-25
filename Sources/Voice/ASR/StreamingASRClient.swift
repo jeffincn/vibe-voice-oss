@@ -300,9 +300,10 @@ actor OverlappingWindowStreamingASRClient: StreamingASRClient {
             onEvent: nil,
             onUsage: { [onEvent] usage in onEvent(.usage(usage)) }
         )
-        onEvent(.final(text))
+        let scrubbed = NativeASRClient.scrubPromptEcho(text, prompt: configuration.prompt)
+        onEvent(.final(scrubbed))
         onEvent(.done)
-        return text
+        return scrubbed
     }
 
     func cancel() async {
@@ -467,7 +468,8 @@ actor OverlappingWindowStreamingASRClient: StreamingASRClient {
             text = try await NativeASRClient.shared.transcribe(
                 samples: samples,
                 configuration: configuration,
-                priorContext: nil
+                priorContext: nil,
+                isLivePartial: true
             ).text
         } else {
             let wav = wavFromPCM16(pcm)
@@ -479,11 +481,11 @@ actor OverlappingWindowStreamingASRClient: StreamingASRClient {
                 onUsage: { [onEvent] usage in onEvent(.usage(usage)) }
             )
         }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if Self.looksLikePromptHallucination(trimmed, prompt: configuration.prompt) {
+        let scrubbed = NativeASRClient.scrubPromptEcho(text, prompt: configuration.prompt)
+        if Self.looksLikePromptHallucination(scrubbed, prompt: configuration.prompt) {
             return ""
         }
-        return trimmed
+        return scrubbed
     }
 
     /// ASR models often echo the hotspot `prompt` during silence / noise.

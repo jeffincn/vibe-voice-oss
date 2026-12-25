@@ -125,19 +125,44 @@ public final class SharedCorrectionLexicon: @unchecked Sendable {
 
     // MARK: - Voice helpers
 
-    /// Canonical terms for ASR hotspot biasing (capped, longest / heaviest first).
+    /// Filter out code-identifier / unit-test noise that poisons ASR hotspot prompts.
+    public static func isASRHotspotCandidate(_ raw: String) -> Bool {
+        let term = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return false }
+        if term.unicodeScalars.allSatisfy(\.isASCII) {
+            let hasWhitespace = term.contains(where: \.isWhitespace)
+            if !hasWhitespace {
+                if term.count > 24 { return false }
+                if term.hasPrefix("test"), term.count > 4 {
+                    let fifth = term[term.index(term.startIndex, offsetBy: 4)]
+                    if fifth.isUppercase || fifth == "_" { return false }
+                }
+                if (term.hasSuffix("Tests") || term.hasSuffix("Test")), term.count > 12 {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    /// Canonical terms for ASR hotspot biasing.
+    /// Restricts to user-curated rows so auto-scanned repository identifiers
+    /// (which belong in Pinyin IMK lookup) never flood local ASR system prompts.
     public func canonicalTerms(limit: Int = 80) -> [String] {
         lock.lock(); defer { lock.unlock() }
         ensureLoadedLocked()
         var seen = Set<String>()
         var result: [String] = []
-        let ranked = entries.sorted {
-            if $0.weight != $1.weight { return $0.weight > $1.weight }
-            return $0.canonical.count > $1.canonical.count
-        }
+        let ranked = entries
+            .filter { $0.source == .user && Self.isASRHotspotCandidate($0.canonical) }
+            .sorted {
+                if $0.weight != $1.weight { return $0.weight > $1.weight }
+                if $0.canonical.count != $1.canonical.count { return $0.canonical.count < $1.canonical.count }
+                return $0.canonical < $1.canonical
+            }
         for entry in ranked {
             let term = entry.canonical
-            guard !term.isEmpty, seen.insert(term).inserted else { continue }
+            guard seen.insert(term.lowercased()).inserted else { continue }
             result.append(term)
             if result.count >= limit { break }
         }
@@ -164,7 +189,10 @@ public final class SharedCorrectionLexicon: @unchecked Sendable {
 
         if lines.count < limit {
             let fillers = entries.filter {
-                $0.aliases.isEmpty && ($0.kind == .proper || $0.kind == .term || $0.weight >= 8_000)
+                $0.aliases.isEmpty
+                    && $0.source == .user
+                    && Self.isASRHotspotCandidate($0.canonical)
+                    && ($0.kind == .proper || $0.kind == .term || $0.weight >= 8_000)
             }
             .sorted { $0.weight > $1.weight }
             for entry in fillers {

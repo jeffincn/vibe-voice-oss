@@ -152,25 +152,31 @@ actor NativeASRClient {
                 throw TranscriptionError.localRuntime("样本转写仅支持 SenseVoiceSmall、Qwen3-ASR 或 WhisperKit。")
             }
             let stt = try await loadQwen(configuration: configuration)
-            let prompt = recognitionPrompt(configuration)
-            let prior = priorContext?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let prompt = Self.filteredQwenPrompt(
+                recognitionPrompt(configuration),
+                language: configuration.language,
+                isLivePartial: isLivePartial
+            )
+            let prior = isLivePartial
+                ? ""
+                : (priorContext?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
             let context: String?
             if prompt.isEmpty, prior.isEmpty {
                 context = nil
             } else if prior.isEmpty {
                 context = prompt
             } else if prompt.isEmpty {
-                // Keep last ~500 chars so the decoder sees recent dialogue, not unbounded history.
-                context = String(prior.suffix(500))
+                // Keep recent spoken dialogue concise so the 0.6B decoder stays grounded.
+                context = String(prior.suffix(200))
             } else {
-                context = prompt + "\n" + String(prior.suffix(500))
+                context = prompt + "\n" + String(prior.suffix(200))
             }
             let result = try await stt.transcribe(
                 audio: samples,
                 language: qwenLanguage(configuration.language),
                 context: context
             )
-            let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = Self.scrubPromptEcho(result.text, prompt: prompt)
             guard !text.isEmpty else { throw TranscriptionError.emptyText }
             return NativeASRSampleResult(
                 text: text,
@@ -539,12 +545,17 @@ actor NativeASRClient {
         configuration: TranscriptionConfiguration
     ) async throws -> String {
         let stt = try await loadQwen(configuration: configuration)
+        let prompt = Self.filteredQwenPrompt(
+            recognitionPrompt(configuration),
+            language: configuration.language,
+            isLivePartial: false
+        )
         let result = try await stt.transcribe(
             file: audioURL,
             language: qwenLanguage(configuration.language),
-            context: recognitionPrompt(configuration).nilIfEmpty
+            context: prompt.nilIfEmpty
         )
-        let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = Self.scrubPromptEcho(result.text, prompt: prompt)
         guard !text.isEmpty else { throw TranscriptionError.emptyText }
         return text
     }
@@ -981,6 +992,153 @@ actor NativeASRClient {
         case let value?:
             return value
         }
+    }
+
+    /// Filter Qwen3-ASR hotword prompts so live partials never carry a system prompt
+    /// and code-identifier noise cannot poison a 0.6B decoder.
+    nonisolated static func filteredQwenPrompt(
+        _ rawPrompt: String,
+        language: String,
+        isLivePartial: Bool
+    ) -> String {
+        if isLivePartial { return "" }
+        let separators = CharacterSet(charactersIn: "\n,，;；")
+        var seen = Set<String>()
+        var kept: [String] = []
+        var totalChars = 0
+        for raw in rawPrompt.components(separatedBy: separators) {
+            let term = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !term.isEmpty else { continue }
+            guard SharedCorrectionLexicon.isASRHotspotCandidate(term) else { continue }
+            guard seen.insert(term.lowercased()).inserted else { continue }
+            let nextLength = kept.isEmpty ? term.count : totalChars + 2 + term.count
+            if nextLength > 120 || kept.count >= 12 { break }
+            kept.append(term)
+            totalChars = nextLength
+        }
+        return kept.joined(separator: ", ")
+    }
+
+    /// Strip partial or full hotword-prompt echoes that small autoregressive ASR models
+    /// (such as Qwen3-ASR 0.6B) occasionally copy from `<|im_start|>system` into output.
+    nonisolated static func scrubPromptEcho(_ rawText: String, prompt: String) -> String {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        let promptTerms = prompt
+            .components(separatedBy: CharacterSet(charactersIn: "\n,，;；"))
+            .map { compactAlphanumeric($0) }
+            .filter { !$0.isEmpty }
+        let compactPrompt = Array(compactAlphanumeric(prompt))
+        guard compactPrompt.count >= 8 else { return trimmed }
+
+        var compactChars: [Character] = []
+        var originalRanges: [Range<String.Index>] = []
+        var idx = trimmed.startIndex
+        while idx < trimmed.endIndex {
+            let next = trimmed.index(after: idx)
+            let ch = trimmed[idx]
+            if ch.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) }) {
+                for lc in ch.lowercased() {
+                    compactChars.append(lc)
+                    originalRanges.append(idx..<next)
+                }
+            }
+            idx = next
+        }
+        guard compactChars.count >= 8 else { return trimmed }
+
+        // Index 4-character grams in compactPrompt for fast contiguous-substring lookup.
+        var gramIndex: [String: [Int]] = [:]
+        if compactPrompt.count >= 4 {
+            for pos in 0...(compactPrompt.count - 4) {
+                let gram = String(compactPrompt[pos..<(pos + 4)])
+                gramIndex[gram, default: []].append(pos)
+            }
+        }
+
+        // Adjacent prompt-term signatures (including partial suffix of term k + full term k+1).
+        var adjacentSignatures: [String] = []
+        if promptTerms.count >= 2 {
+            for k in 0..<(promptTerms.count - 1) {
+                let prev = promptTerms[k]
+                let next = promptTerms[k + 1]
+                let prefixLen = min(prev.count, 3)
+                adjacentSignatures.append(String(prev.suffix(prefixLen)) + next)
+            }
+        }
+
+        var echoRanges: [Range<Int>] = []
+        var i = 0
+        while i + 8 <= compactChars.count {
+            let gram = String(compactChars[i..<(i + 4)])
+            var bestLen = 0
+            if let positions = gramIndex[gram] {
+                for pos in positions {
+                    var len = 4
+                    while i + len < compactChars.count,
+                          pos + len < compactPrompt.count,
+                          compactChars[i + len] == compactPrompt[pos + len] {
+                        len += 1
+                    }
+                    if len > bestLen { bestLen = len }
+                }
+            }
+            if bestLen >= 8 {
+                let isLongEcho = bestLen >= 20
+                let spansAdjacentTerms: Bool
+                if !isLongEcho, !adjacentSignatures.isEmpty {
+                    let slice = String(compactChars[i..<(i + bestLen)])
+                    spansAdjacentTerms = adjacentSignatures.contains { slice.contains($0) }
+                } else {
+                    spansAdjacentTerms = false
+                }
+                if isLongEcho || spansAdjacentTerms {
+                    echoRanges.append(i..<(i + bestLen))
+                    i += bestLen
+                    continue
+                }
+            }
+            i += 1
+        }
+
+        guard !echoRanges.isEmpty else { return trimmed }
+
+        // Build scrubbed string by skipping echo spans and their immediately trailing separators.
+        let trailingSepSet = CharacterSet(charactersIn: " \t\r\n,，;；")
+        var result = ""
+        var cursor = trimmed.startIndex
+        for range in echoRanges {
+            let start = originalRanges[range.lowerBound].lowerBound
+            var end = originalRanges[range.upperBound - 1].upperBound
+            while end < trimmed.endIndex,
+                  trimmed[end].unicodeScalars.allSatisfy({ trailingSepSet.contains($0) }) {
+                end = trimmed.index(after: end)
+            }
+            if start > cursor {
+                result.append(contentsOf: trimmed[cursor..<start])
+            }
+            if end > cursor {
+                cursor = end
+            }
+        }
+        if cursor < trimmed.endIndex {
+            result.append(contentsOf: trimmed[cursor..<trimmed.endIndex])
+        }
+
+        let cleaned = result.trimmingCharacters(in: trailingSepSet)
+        let hasRemainingContent = cleaned.unicodeScalars.contains {
+            CharacterSet.alphanumerics.contains($0)
+        }
+        return hasRemainingContent ? cleaned : ""
+    }
+
+    nonisolated private static func compactAlphanumeric(_ raw: String) -> String {
+        raw.lowercased()
+            .unicodeScalars
+            .filter { CharacterSet.alphanumerics.contains($0) }
+            .map(String.init)
+            .joined()
     }
 
     /// Filter Whisper prompt tokens to avoid cross-script bias (e.g. English terms like "Skills"

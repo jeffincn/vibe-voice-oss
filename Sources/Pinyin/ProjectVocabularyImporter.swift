@@ -23,7 +23,7 @@ public enum ProjectVocabularyImporter {
         let allowedExt: Set<String> = ["swift", "ts", "tsx", "js", "py", "go", "rs", "md"]
         let skipDirs: Set<String> = [
             ".build", "node_modules", "dist", "Vendor", "Pods", ".git",
-            "DerivedData", "xcuserdata",
+            "DerivedData", "xcuserdata", "Tests", "Test", "__tests__", "Fixtures", "Mocks",
         ]
 
         while let item = enumerator.nextObject() as? URL {
@@ -104,6 +104,8 @@ public enum ProjectVocabularyImporter {
             guard let match,
                   let swiftRange = Range(match.range(at: 1), in: text) else { return }
             let symbol = String(text[swiftRange])
+            if symbol.count > 28 { return }
+            if !SharedCorrectionLexicon.isASRHotspotCandidate(symbol) { return }
             // Drop all-lowercase short noise and pure language keywords.
             let banned: Set<String> = [
                 "func", "class", "struct", "enum", "return", "import", "public",

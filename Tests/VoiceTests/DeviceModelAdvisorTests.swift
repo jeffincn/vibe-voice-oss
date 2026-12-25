@@ -133,4 +133,51 @@ final class DeviceModelAdvisorTests: XCTestCase {
         )
         XCTAssertEqual(DeviceModelAdvisor.hudBadge(for: api), "whisper-large-v3-turbo")
     }
+
+    func testFilteredQwenPromptDropsLivePartialAndCodeNoise() {
+        let raw = """
+        Skills, testMigratesTheLegacyDefaultsValueAndRemovesTheClearTextCopy, \
+        KeychainStoreTests, fallbackPreservesRimeOrderUntilTheUserAcceptsSomethingElse, \
+        Core ML, 灵翰语音
+        """
+        XCTAssertEqual(
+            NativeASRClient.filteredQwenPrompt(raw, language: "yue", isLivePartial: true),
+            ""
+        )
+        XCTAssertEqual(
+            NativeASRClient.filteredQwenPrompt(raw, language: "yue", isLivePartial: false),
+            "Skills, Core ML, 灵翰语音"
+        )
+    }
+
+    func testScrubPromptEchoStripsLeakedIdentifiersAndPreservesRealSpeech() {
+        let leakedPrompt = [
+            "testSecretsLeftInTheStandardDefaultsAreMigratedForwardAndScrubbed",
+            "testMigratesTheLegacyDefaultsValueAndRemovesTheClearTextCopy",
+            "testOriginalCanBeAddedOrRemovedIndependentlyFromTranslations",
+            "testAnAlreadyStoredKeyWinsAndStillClearsAStaleClearTextCopy",
+            "testLegacyBilingualPreferenceMigratesToOneTranslationTarget",
+        ].joined(separator: ", ")
+
+        let echoedOutput = """
+        rwardAndScrubbed, testMigratesTheLegacyDefaultsValueAndRemovesTheClearTextCopy, \
+        testOriginalCanBeAddedOrRemovedIndependentlyFromTranslations, \
+        testAnAlreadyStoredKeyWinsAndStillClearsAStaleClearTextCopy, \
+        testLegacyBilingualPreferenceMigrates 當前使用的是。
+        """
+        XCTAssertEqual(
+            NativeASRClient.scrubPromptEcho(echoedOutput, prompt: leakedPrompt),
+            "當前使用的是。"
+        )
+
+        let shortPrompt = "Core ML, 灵翰语音, 魔法棒"
+        XCTAssertEqual(
+            NativeASRClient.scrubPromptEcho("Core ML, 灵翰语音", prompt: shortPrompt),
+            ""
+        )
+        XCTAssertEqual(
+            NativeASRClient.scrubPromptEcho("我今天测试了Core ML和灵翰语音的效果", prompt: shortPrompt),
+            "我今天测试了Core ML和灵翰语音的效果"
+        )
+    }
 }

@@ -100,4 +100,59 @@ struct SharedCorrectionLexiconTests {
         let saved = try String(contentsOf: lexicon.storageURL, encoding: .utf8)
         #expect(saved.contains("\tmigrated"))
     }
+
+    @Test func canonicalTermsExcludesProjectAndMigratedCodeNoise() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SharedCorrection-asr-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let lexicon = SharedCorrectionLexicon(directory: dir)
+        #expect(lexicon.replaceAll([
+            SharedCorrectionEntry(
+                canonical: "testMigratesTheLegacyDefaultsValueAndRemovesTheClearTextCopy",
+                pinyinCode: "testmigratesthelegacydefaultsvalueandremovesthecleartextcopy",
+                kind: .proper,
+                weight: 100,
+                source: .migrated
+            ),
+            SharedCorrectionEntry(
+                canonical: "accessibilityReduceMotion",
+                pinyinCode: "accessibilityreducemotion",
+                kind: .proper,
+                weight: 100,
+                source: .project
+            ),
+            SharedCorrectionEntry(
+                canonical: "testShouldNotBiasASR",
+                pinyinCode: "testshouldnotbiasasr",
+                kind: .proper,
+                weight: 100,
+                source: .user
+            ),
+            SharedCorrectionEntry(
+                canonical: "Core ML",
+                pinyinCode: "coreml",
+                kind: .proper,
+                weight: 100,
+                source: .user
+            ),
+            SharedCorrectionEntry(
+                canonical: "魔法棒",
+                pinyinCode: "mofabang",
+                kind: .phrase,
+                weight: 12000,
+                source: .user
+            ),
+        ]))
+
+        let terms = lexicon.canonicalTerms()
+        #expect(terms == ["魔法棒", "Core ML"])
+
+        let block = lexicon.correctionPromptBlock()
+        #expect(block.contains("魔法棒"))
+        #expect(block.contains("Core ML"))
+        #expect(!block.contains("testMigrates"))
+        #expect(!block.contains("accessibilityReduceMotion"))
+    }
 }
