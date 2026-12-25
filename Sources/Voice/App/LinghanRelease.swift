@@ -1,10 +1,13 @@
 import AppKit
 import CryptoKit
+import OSLog
 import Security
+
+private let updaterLogger = Logger(subsystem: "app.vibevoice.oss.macos", category: "Updater")
 
 enum UpdateFailure: Error {
     case release, download, incomplete, checksum, invalidPackage
-    case installedSignature, missingTeam, teamMismatch, signature, location, busy, recovery
+    case installedSignature, missingTeam, teamMismatch, signature, location, busy, recovery, cancelled
 }
 
 struct LinghanRelease: Decodable, Sendable {
@@ -117,7 +120,7 @@ struct UpdateDownload: Sendable {
         }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        process.arguments = ["-x", "-k", archive.path, directory.path]
+        process.arguments = ["-x", "-k", "--norsrc", archive.path, directory.path]
         try process.run()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else { throw UpdateFailure.invalidPackage }
@@ -225,29 +228,274 @@ struct BundleSwap: Sendable {
     let installed: URL
     let staged: URL
 
+    enum SwapError: Error {
+        case permissionDenied
+    }
+
+    typealias PrivilegedExecutor = @Sendable ([BundleSwap], Bool) async throws -> Void
+
     func exchange() throws {
         guard renamex_np(installed.path, staged.path, UInt32(RENAME_SWAP)) == 0 else {
+            let code = errno
+            if code == EACCES || code == EPERM {
+                updaterLogger.info("Unprivileged swap denied (errno=\(code)) for \(self.installed.path, privacy: .public); administrator privileges required")
+                throw SwapError.permissionDenied
+            }
+            updaterLogger.error("Bundle swap failed (errno=\(code)) for \(self.installed.path, privacy: .public)")
             throw UpdateFailure.location
         }
     }
 
     /// Keep the old bundles until Launch Services accepts the new instance.
+    /// Falls back to a single administrator-authorized swap when targets are
+    /// root-owned (such as bundles installed by `.pkg` under `/Applications`
+    /// or `/Library/Input Methods`).
     @MainActor
-    static func install(_ swaps: [Self], launch: () async throws -> Void) async throws {
+    static func install(
+        _ swaps: [Self],
+        elevate: PrivilegedExecutor? = Self.runPrivilegedSwaps,
+        launch: () async throws -> Void
+    ) async throws {
         var applied: [Self] = []
-        do {
-            for swap in swaps {
+        var usedElevation = false
+
+        for swap in swaps {
+            do {
                 try swap.exchange()
                 applied.append(swap)
+            } catch SwapError.permissionDenied {
+                try rollbackUnprivileged(applied)
+                applied.removeAll()
+                usedElevation = true
+                break
+            } catch {
+                try rollbackUnprivileged(applied)
+                throw error
             }
+        }
+
+        if usedElevation {
+            guard let elevate else { throw UpdateFailure.location }
+            try await elevate(swaps, false)
+        }
+
+        do {
             try await launch()
         } catch {
-            var recovered = true
-            for swap in applied.reversed() {
-                do { try swap.exchange() } catch { recovered = false }
+            if usedElevation {
+                guard let elevate else { throw UpdateFailure.recovery }
+                do {
+                    try await elevate(swaps, true)
+                } catch {
+                    throw UpdateFailure.recovery
+                }
+            } else {
+                try rollbackUnprivileged(applied)
             }
-            if !recovered { throw UpdateFailure.recovery }
             throw error
+        }
+    }
+
+    private static func rollbackUnprivileged(_ applied: [Self]) throws {
+        var recovered = true
+        for swap in applied.reversed() {
+            do { try swap.exchange() } catch { recovered = false }
+        }
+        if !recovered { throw UpdateFailure.recovery }
+    }
+
+    private static func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    static func buildPrivilegedSwapScript(
+        _ swaps: [Self],
+        rollback: Bool,
+        userOwner: String
+    ) throws -> String {
+        guard !swaps.isEmpty else { throw UpdateFailure.location }
+        for swap in swaps {
+            for path in [swap.installed.path, swap.staged.path] {
+                guard path.hasPrefix("/"),
+                      !path.contains("\0"),
+                      !path.contains("\n"),
+                      !path.contains("\r") else {
+                    throw UpdateFailure.location
+                }
+            }
+        }
+
+        let installedArray = swaps.map { shellQuote($0.installed.path) }.joined(separator: " ")
+        let stagedArray = swaps.map { shellQuote($0.staged.path) }.joined(separator: " ")
+        let quotedUserOwner = shellQuote(userOwner)
+
+        if rollback {
+            return """
+            #!/bin/zsh
+            set -uo pipefail
+            INSTALLED=(\(installedArray))
+            STAGED=(\(stagedArray))
+            LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+            RECOVERY_OK=1
+
+            for (( i=${#INSTALLED}; i>=1; i-- )); do
+                inst="${INSTALLED[i]}"
+                stg="${STAGED[i]}"
+                tmp="${stg}.swap-tmp"
+                owner_file="${stg}.orig-owner"
+                owner=""
+                if [[ -f "$owner_file" ]]; then
+                    owner=$(<"$owner_file")
+                fi
+                if [[ "$inst" == *"/Input Methods/"* ]]; then
+                    /usr/bin/killall VibeVoiceInputMethod 2>/dev/null || true
+                fi
+                /bin/rm -rf "$tmp"
+                if /bin/mv "$inst" "$tmp" && /bin/mv "$stg" "$inst" && /bin/mv "$tmp" "$stg"; then
+                    if [[ "$(/usr/bin/id -u)" == "0" && -n "$owner" ]]; then
+                        /usr/sbin/chown -R "$owner" "$inst" || RECOVERY_OK=0
+                    fi
+                    /bin/rm -f "$owner_file"
+                    target_app="$inst"
+                    [[ "$target_app" == */Contents ]] && target_app="${target_app:h}"
+                    "$LSREGISTER" -f "$target_app" >/dev/null 2>&1 || true
+                else
+                    RECOVERY_OK=0
+                fi
+            done
+
+            if [[ "$RECOVERY_OK" != "1" ]]; then
+                echo "LINGHAN_SWAP_RECOVERY_FAILED" >&2
+                exit 42
+            fi
+            exit 0
+            """
+        }
+
+        return """
+        #!/bin/zsh
+        set -uo pipefail
+        INSTALLED=(\(installedArray))
+        STAGED=(\(stagedArray))
+        USER_OWNER=\(quotedUserOwner)
+        LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+        typeset -a APPLIED
+        typeset -a OWNERS
+
+        rollback_all() {
+            local failed_index="$1"
+            local inst="${INSTALLED[failed_index]}"
+            local stg="${STAGED[failed_index]}"
+            local tmp="${stg}.swap-tmp"
+            local ok=1
+
+            if [[ ! -e "$inst" && -e "$tmp" ]]; then
+                /bin/mv "$tmp" "$inst" || ok=0
+            elif [[ -e "$inst" && -e "$tmp" && ! -e "$stg" ]]; then
+                /bin/mv "$inst" "$stg" && /bin/mv "$tmp" "$inst" || ok=0
+            fi
+
+            for (( j=${#APPLIED}; j>=1; j-- )); do
+                local idx="${APPLIED[j]}"
+                local r_inst="${INSTALLED[idx]}"
+                local r_stg="${STAGED[idx]}"
+                local r_tmp="${r_stg}.swap-tmp"
+                local r_owner="${OWNERS[j]}"
+                /bin/rm -rf "$r_tmp"
+                if /bin/mv "$r_inst" "$r_tmp" && /bin/mv "$r_stg" "$r_inst" && /bin/mv "$r_tmp" "$r_stg"; then
+                    if [[ "$(/usr/bin/id -u)" == "0" && -n "$r_owner" ]]; then
+                        /usr/sbin/chown -R "$r_owner" "$r_inst" || ok=0
+                    fi
+                else
+                    ok=0
+                fi
+            done
+
+            if [[ "$ok" != "1" ]]; then
+                echo "LINGHAN_SWAP_RECOVERY_FAILED" >&2
+                exit 42
+            fi
+            exit 1
+        }
+
+        for (( i=1; i<=${#INSTALLED}; i++ )); do
+            inst="${INSTALLED[i]}"
+            stg="${STAGED[i]}"
+            tmp="${stg}.swap-tmp"
+            owner_file="${stg}.orig-owner"
+
+            if [[ ! -e "$inst" || ! -e "$stg" ]]; then
+                rollback_all "$i"
+            fi
+
+            owner=$(/usr/bin/stat -f '%u:%g' "$inst") || rollback_all "$i"
+            printf '%s' "$owner" > "$owner_file" || rollback_all "$i"
+
+            if [[ "$inst" == *"/Input Methods/"* ]]; then
+                /usr/bin/killall VibeVoiceInputMethod 2>/dev/null || true
+            fi
+
+            /bin/rm -rf "$tmp"
+            if ! /bin/mv "$inst" "$tmp" || ! /bin/mv "$stg" "$inst" || ! /bin/mv "$tmp" "$stg"; then
+                rollback_all "$i"
+            fi
+
+            APPLIED+=("$i")
+            OWNERS+=("$owner")
+
+            if [[ "$(/usr/bin/id -u)" == "0" ]]; then
+                /usr/sbin/chown -R "$owner" "$inst" || rollback_all "$i"
+                /usr/sbin/chown -R "$USER_OWNER" "$stg" "$owner_file" || true
+            fi
+
+            target_app="$inst"
+            [[ "$target_app" == */Contents ]] && target_app="${target_app:h}"
+            /usr/bin/xattr -cr "$target_app" 2>/dev/null || true
+            "$LSREGISTER" -f "$target_app" >/dev/null 2>&1 || true
+        done
+        exit 0
+        """
+    }
+
+    @Sendable
+    static func runPrivilegedSwaps(_ swaps: [Self], rollback: Bool) async throws {
+        let userOwner = "\(getuid()):\(getgid())"
+        let script = try buildPrivilegedSwapScript(swaps, rollback: rollback, userOwner: userOwner)
+        let scriptURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("linghan-update-\(UUID().uuidString).zsh")
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+        defer { try? FileManager.default.removeItem(at: scriptURL) }
+
+        let command = "/bin/zsh " + shellQuote(scriptURL.path)
+        let (status, stderr) = try await Task.detached(priority: .userInitiated) { () throws -> (Int32, String) in
+            let process = Process()
+            let errPipe = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            process.arguments = [
+                "-e", "on run argv",
+                "-e", "do shell script (item 1 of argv) with administrator privileges",
+                "-e", "end run",
+                "--", command,
+            ]
+            process.standardError = errPipe
+            try process.run()
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return (process.terminationStatus, String(decoding: errData, as: UTF8.self))
+        }.value
+
+        guard status == 0 else {
+            if stderr.contains("(-128)") {
+                updaterLogger.info("User cancelled administrator authorization for update")
+                throw UpdateFailure.cancelled
+            }
+            if stderr.contains("LINGHAN_SWAP_RECOVERY_FAILED") {
+                updaterLogger.error("Privileged swap rollback failed: \(stderr, privacy: .public)")
+                throw UpdateFailure.recovery
+            }
+            updaterLogger.error("Privileged swap failed (status=\(status)): \(stderr, privacy: .public)")
+            throw UpdateFailure.location
         }
     }
 }

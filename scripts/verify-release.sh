@@ -14,6 +14,17 @@ for file in "Linghan-$tag.zip" "Linghan-$tag.pkg" "Linghan-InputMethod-$tag.pkg"
     actual=$(shasum -a 256 "$file")
     [[ "$actual" == "$(<"$file.sha256")" ]] || { echo "Checksum mismatch: $file" >&2; exit 1; }
 done
+# Reject archives polluted with macOS AppleDouble sidecars (._*), __MACOSX,
+# or unexpected top-level entries that break strict verification or unpacking.
+zip_entries=$(/usr/bin/unzip -Z -1 "Linghan-$tag.zip")
+[[ -n "$zip_entries" ]] || { echo "Empty release archive: Linghan-$tag.zip" >&2; exit 1; }
+while IFS= read -r entry; do
+    if [[ "$entry" != Linghan.app/* || "$entry" == *"/._"* || "$entry" == "._"* || "$entry" == __MACOSX/* ]]; then
+        echo "Disallowed entry in Linghan-$tag.zip: $entry" >&2
+        exit 1
+    fi
+done <<< "$zip_entries"
+
 ditto -x -k "Linghan-$tag.zip" "$work/zip"
 pkgutil --expand-full "Linghan-$tag.pkg" "$work/both"
 pkgutil --expand-full "Linghan-InputMethod-$tag.pkg" "$work/ime"

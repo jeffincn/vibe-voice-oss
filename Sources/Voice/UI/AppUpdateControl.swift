@@ -77,7 +77,12 @@ final class AppUpdater: ObservableObject {
                 let config = NSWorkspace.OpenConfiguration()
                 config.createsNewApplicationInstance = true
                 config.activates = false
-                let launched = try await NSWorkspace.shared.openApplication(at: installed, configuration: config)
+                let launched: NSRunningApplication
+                do {
+                    launched = try await NSWorkspace.shared.openApplication(at: installed, configuration: config)
+                } catch {
+                    throw UpdateFailure.location
+                }
                 guard launched.processIdentifier != ProcessInfo.processInfo.processIdentifier,
                       !launched.isTerminated else { throw UpdateFailure.location }
             }
@@ -90,6 +95,8 @@ final class AppUpdater: ObservableObject {
         } catch {
             if paused { appState.resumeAfterUpdateFailure() }
             switch error {
+            case UpdateFailure.cancelled:
+                state = .available(download)
             case UpdateFailure.incomplete:
                 state = .failed(.updateIncomplete)
             case UpdateFailure.checksum:

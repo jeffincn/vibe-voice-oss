@@ -268,6 +268,24 @@ else
 fi
 codesign --verify --deep --strict "$STAGED_APP"
 
+# Export a clean, xattr-free release archive directly from the local staging
+# directory before File Provider under ~/Documents can attach Finder metadata.
+if [[ -n "${VIBE_VOICE_EXPORT_ZIP:-}" ]]; then
+    ZIP_CLEAN_DIR="$STAGING_DIR/zip-clean"
+    mkdir -p "$ZIP_CLEAN_DIR" "${VIBE_VOICE_EXPORT_ZIP:h}"
+    COPYFILE_DISABLE=1 /usr/bin/ditto --norsrc "$STAGED_APP" "$ZIP_CLEAN_DIR/${APP_NAME}.app"
+    for sidecar in "$ZIP_CLEAN_DIR"/**/._*(ND); do
+        rm -f "$sidecar"
+    done
+    /usr/bin/xattr -cr "$ZIP_CLEAN_DIR/${APP_NAME}.app"
+    codesign --verify --deep --strict "$ZIP_CLEAN_DIR/${APP_NAME}.app"
+    rm -f "$VIBE_VOICE_EXPORT_ZIP"
+    COPYFILE_DISABLE=1 /usr/bin/ditto -c -k --norsrc --keepParent \
+        "$ZIP_CLEAN_DIR/${APP_NAME}.app" \
+        "$VIBE_VOICE_EXPORT_ZIP"
+    echo "Exported clean archive: $VIBE_VOICE_EXPORT_ZIP"
+fi
+
 # Exercise the signed, self-contained InputMethodKit bundle rather than only
 # the SwiftPM build product. This catches packaged librime ABI, dependency,
 # hardened-runtime, and RimeData failures before the broken input method is

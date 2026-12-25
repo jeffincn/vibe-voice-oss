@@ -57,7 +57,13 @@ Developer builds install Linghan.app in dist/ and /Applications, with hidden com
 
 The GitHub release workflow verifies locally signed assets because hosted runners do not have the developer's signing key. Set the repository Actions variable `LINGHAN_RELEASE_TEAM_ID` to the public Team ID in the signing certificate. Never upload or store the signing certificate's private key in GitHub Actions.
 
-Build and package the release on a Mac with that signing identity. Create a GitHub draft release targeting the exact pushed commit and upload these six files: `Linghan-vX.Y.Z.zip`, `Linghan-vX.Y.Z.zip.sha256`, `Linghan-vX.Y.Z.pkg`, `Linghan-vX.Y.Z.pkg.sha256`, `Linghan-InputMethod-vX.Y.Z.pkg`, and `Linghan-InputMethod-vX.Y.Z.pkg.sha256`. Then push the matching `vX.Y.Z` tag. GitHub verifies the checksums, bundle IDs, versions, and Apple signing team before publishing the release and opening a Homebrew cask update pull request.
+Build, package, and locally verify all six release files on a Mac with that signing identity:
+
+```zsh
+zsh scripts/package-release.sh
+```
+
+This exports a clean, extended-attribute-free `Linghan-vX.Y.Z.zip`, both `.pkg` installers, and their matching `.sha256` files into `dist/release-vX.Y.Z/`, and runs `scripts/verify-release.sh` before finishing. Create a GitHub draft release targeting the exact pushed commit, upload all six files from `dist/release-vX.Y.Z/`, and push the matching `vX.Y.Z` tag. GitHub verifies the checksums, archive cleanliness, bundle IDs, versions, and Apple signing team before publishing the release and opening a Homebrew cask update pull request.
 
 ## Learning across dictation and Pinyin
 
