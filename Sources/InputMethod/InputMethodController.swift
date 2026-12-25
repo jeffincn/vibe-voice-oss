@@ -97,6 +97,7 @@ final class InputMethodController: IMKInputController {
         let tracker = associationTopicTracker
         return CachingAsyncSemanticProvider(
             backend: CompositeSemanticAssociationBackend([
+                Semantic2BAssociationBackend(),
                 TinyAssociationLMBackend(),
                 ContextualSemanticAssociationBackend(embedding: embedding),
             ]),

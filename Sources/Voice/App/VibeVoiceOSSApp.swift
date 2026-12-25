@@ -14,6 +14,7 @@ private class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Semantic2BService.shared.start()
         let center = NotificationCenter.default
         windowObservers = [
             center.addObserver(
@@ -46,6 +47,10 @@ private class AppDelegate: NSObject, NSApplicationDelegate {
                 Task { @MainActor in AppActivation.demoteIfNoUserWindows() }
             },
         ]
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        Semantic2BService.shared.stop()
     }
 
     deinit {
